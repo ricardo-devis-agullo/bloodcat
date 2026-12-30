@@ -1,0 +1,12 @@
+namespace bloodcat.bench
+
+test "the benchmark configs evaluate the paths they are meant to measure" {
+    let cfg = config(HEAVY)
+    let u: Option<bloodcat.User> = .Some(user())
+    let e = cfg.evaluate("heavy", .Some(bloodcat.Value.Str("")), u)
+    assert e.matched_rule == .Some(9)
+    assert e.matched_option.is_some()
+    assert config(SIMPLE).get_bool("simple", false, u)
+    assert cfg.evaluate("percent", .None, u).matched_option.is_some()
+    assert cfg.evaluate("sensitive", .None, u).value == .Some(bloodcat.Value.Bool(false))
+}

@@ -1,0 +1,317 @@
+/// Reads a config JSON v6 document into [[Config]]. Unknown members are skipped; a member of the
+/// wrong JSON type makes the document invalid, like the official SDKs' strict deserializers.
+namespace bloodcat
+
+/// The config JSON could not be read.
+@derive(std.Show)
+pub struct ParseError {
+    pub message: str
+}
+
+/// Parses a config JSON (`config_v6.json`).
+pub fn Config.parse(json: [u8]) -> Config fails { ParseError } {
+    parse_root(json) catch { e => fail ParseError { message: e.format_in(json) } }
+}
+
+priv fn parse_root(json: [u8]) -> Config fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let cfg = Config.empty()
+    let it = root
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "f" {
+            if !is_null(f.value)? { cfg.settings = parse_settings(f.value)? }
+        } else if key == "s" {
+            if !is_null(f.value)? { cfg.segments = parse_segments(f.value)? }
+        } else if key == "p" {
+            if !is_null(f.value)? { cfg.preferences = parse_preferences(f.value)? }
+        }
+    }
+    cfg
+}
+
+priv fn is_null(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? == std.json.Kind.Null }
+
+priv fn opt_text(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if is_null(c)? { return .None }
+    .Some(c.as_str()?)
+}
+
+priv fn parse_preferences(c: std.json.Cursor) -> Preferences fails { std.json.Bad } {
+    let p = Preferences {}
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "u" {
+            p.base_url = opt_text(f.value)?
+        } else if key == "r" {
+            if !is_null(f.value)? {
+                let r = f.value.as_i64()?
+                p.redirect = if r == 1 { .Should } else if r == 2 { .Force } else { .No }
+            }
+        } else if key == "s" {
+            p.salt = opt_text(f.value)?
+        }
+    }
+    p
+}
+
+priv fn parse_settings(c: std.json.Cursor) -> Map<str, Setting> fails { std.json.Bad } {
+    let out = Map.new<str, Setting>()
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if !is_null(f.value)? { out.insert(key, parse_setting(f.value)?) }
+    }
+    out
+}
+
+priv fn parse_setting(c: std.json.Cursor) -> Setting fails { std.json.Bad } {
+    let s = Setting {}
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "t" {
+            if !is_null(f.value)? {
+                let t = f.value.as_i64()?
+                s.setting_type = if t == 0 { .Bool } else if t == 1 { .Str } else if t == 2 { .Int } else if t == 3 { .Double } else { .Unknown }
+            }
+        } else if key == "v" {
+            s.served.value = parse_value(f.value)?
+        } else if key == "i" {
+            s.served.variation_id = opt_text(f.value)?
+        } else if key == "a" {
+            s.percentage_attribute = opt_text(f.value)?
+        } else if key == "r" {
+            if !is_null(f.value)? { s.rules = parse_rules(f.value)? }
+        } else if key == "p" {
+            if !is_null(f.value)? { s.options = parse_options(f.value)? }
+        }
+    }
+    s
+}
+
+/// A `{"b"|"s"|"i"|"d": ..}` value; `.None` when no value or more than one is present.
+priv fn parse_value(c: std.json.Cursor) -> Option<Value> fails { std.json.Bad } {
+    if is_null(c)? { return .None }
+    let found: Option<Value> = .None
+    let count: u64 = 0
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if is_null(f.value)? { continue }
+        if key == "b" {
+            found = .Some(Value.Bool(f.value.as_bool()?))
+            count += 1
+        } else if key == "s" {
+            found = .Some(Value.Str(f.value.as_str()?))
+            count += 1
+        } else if key == "i" {
+            found = .Some(Value.Int(f.value.as_i64()?))
+            count += 1
+        } else if key == "d" {
+            found = .Some(Value.Double(f.value.as_f64()?))
+            count += 1
+        }
+    }
+    if count == 1 { found } else { .None }
+}
+
+priv fn parse_served(c: std.json.Cursor) -> Served fails { std.json.Bad } {
+    let s = Served {}
+    if is_null(c)? { return s }
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "v" {
+            s.value = parse_value(f.value)?
+        } else if key == "i" {
+            s.variation_id = opt_text(f.value)?
+        }
+    }
+    s
+}
+
+priv fn parse_options(c: std.json.Cursor) -> Vec<PercentageOption> fails { std.json.Bad } {
+    let out: Vec<PercentageOption> = []
+    let it = c
+    while (it.next_elem()?) is .Some(e) {
+        let o = PercentageOption {}
+        let fields = e
+        while (fields.next_field()?) is .Some(f) {
+            let key = f.key_str()?
+            if key == "p" {
+                if !is_null(f.value)? { o.percentage = f.value.as_u64()? }
+            } else if key == "v" {
+                o.served.value = parse_value(f.value)?
+            } else if key == "i" {
+                o.served.variation_id = opt_text(f.value)?
+            }
+        }
+        out.push(o)
+    }
+    out
+}
+
+priv fn parse_rules(c: std.json.Cursor) -> Vec<TargetingRule> fails { std.json.Bad } {
+    let out: Vec<TargetingRule> = []
+    let it = c
+    while (it.next_elem()?) is .Some(e) {
+        let r = TargetingRule {}
+        let served: Option<Served> = .None
+        let options: Option<Vec<PercentageOption>> = .None
+        let fields = e
+        while (fields.next_field()?) is .Some(f) {
+            let key = f.key_str()?
+            if key == "c" {
+                if !is_null(f.value)? { r.conditions = parse_conditions(f.value)? }
+            } else if key == "s" {
+                if !is_null(f.value)? { served = .Some(parse_served(f.value)?) }
+            } else if key == "p" {
+                if !is_null(f.value)? { options = .Some(parse_options(f.value)?) }
+            }
+        }
+        r.then = match (served, options) {
+            (.Some(s), .None) => Then.Value(s),
+            (.None, .Some(o)) => Then.Options(o),
+            _ => Then.Missing,
+        }
+        out.push(r)
+    }
+    out
+}
+
+priv fn parse_conditions(c: std.json.Cursor) -> Vec<Condition> fails { std.json.Bad } {
+    let out: Vec<Condition> = []
+    let it = c
+    while (it.next_elem()?) is .Some(e) {
+        let found: Condition = .Invalid
+        let count: u64 = 0
+        let fields = e
+        while (fields.next_field()?) is .Some(f) {
+            let key = f.key_str()?
+            if is_null(f.value)? { continue }
+            if key == "u" {
+                found = Condition.User(parse_user_condition(f.value)?)
+                count += 1
+            } else if key == "s" {
+                found = Condition.Segment(parse_segment_condition(f.value)?)
+                count += 1
+            } else if key == "p" {
+                found = Condition.Prerequisite(parse_prerequisite(f.value)?)
+                count += 1
+            }
+        }
+        out.push(if count == 1 { found } else { Condition.Invalid })
+    }
+    out
+}
+
+priv fn parse_user_condition(c: std.json.Cursor) -> UserCondition fails { std.json.Bad } {
+    let u = UserCondition {}
+    let count: u64 = 0
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "a" {
+            u.attribute = opt_text(f.value)?
+        } else if key == "c" {
+            if !is_null(f.value)? { u.comparator = f.value.as_u64()? }
+        } else if key == "s" {
+            if !is_null(f.value)? {
+                u.comparand = Comparand.Text(f.value.as_str()?)
+                count += 1
+            }
+        } else if key == "d" {
+            if !is_null(f.value)? {
+                u.comparand = Comparand.Number(f.value.as_f64()?)
+                count += 1
+            }
+        } else if key == "l" {
+            if !is_null(f.value)? {
+                u.comparand = parse_text_list(f.value)?
+                count += 1
+            }
+        }
+    }
+    if count > 1 { u.comparand = .Invalid }
+    preparse_semver(mut u)
+    u
+}
+
+/// A string array; a `null` element makes the comparison value invalid (`.Invalid`), which fails
+/// the evaluation like the SDKs do.
+priv fn parse_text_list(c: std.json.Cursor) -> Comparand fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let valid = true
+    let it = c
+    while (it.next_elem()?) is .Some(e) {
+        if is_null(e)? { valid = false } else { out.push(e.as_str()?) }
+    }
+    if valid { Comparand.List(out) } else { Comparand.Invalid }
+}
+
+/// Semver operators compare against pre-parsed versions (the .NET SDK does the same).
+priv fn preparse_semver(mut u: UserCondition) {
+    if u.comparator == 4 || u.comparator == 5 {
+        if u.comparand is Comparand.List(items) {
+            let parsed: Vec<Option<SemVer>> = []
+            for item in items { parsed.push(SemVer.parse(item.trim())) }
+            u.semver_list = parsed
+        }
+    } else if u.comparator >= 6 && u.comparator <= 9 {
+        if u.comparand is Comparand.Text(t) { u.semver = SemVer.parse(t.trim()) }
+    }
+}
+
+priv fn parse_segment_condition(c: std.json.Cursor) -> SegmentCondition fails { std.json.Bad } {
+    let s = SegmentCondition {}
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "s" {
+            if !is_null(f.value)? { s.index = .Some(f.value.as_u64()?) }
+        } else if key == "c" {
+            if !is_null(f.value)? { s.comparator = f.value.as_u64()? }
+        }
+    }
+    s
+}
+
+priv fn parse_prerequisite(c: std.json.Cursor) -> PrerequisiteCondition fails { std.json.Bad } {
+    let p = PrerequisiteCondition {}
+    let it = c
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "f" {
+            p.key = opt_text(f.value)?
+        } else if key == "c" {
+            if !is_null(f.value)? { p.comparator = f.value.as_u64()? }
+        } else if key == "v" {
+            p.value = parse_value(f.value)?
+        }
+    }
+    p
+}
+
+priv fn parse_segments(c: std.json.Cursor) -> Vec<Segment> fails { std.json.Bad } {
+    let out: Vec<Segment> = []
+    let it = c
+    while (it.next_elem()?) is .Some(e) {
+        let s = Segment {}
+        let fields = e
+        while (fields.next_field()?) is .Some(f) {
+            let key = f.key_str()?
+            if key == "n" {
+                s.name = opt_text(f.value)?
+            } else if key == "r" {
+                if !is_null(f.value)? {
+                    let conds = f.value
+                    while (conds.next_elem()?) is .Some(u) { s.conditions.push(Condition.User(parse_user_condition(u)?)) }
+                }
+            }
+        }
+        out.push(s)
+    }
+    out
+}

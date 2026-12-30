@@ -1,0 +1,154 @@
+namespace bloodcat
+
+// The official SDKs' evaluation test matrices (testdata/testmatrix*.csv, MIT, from
+// configcat/go-sdk) against the configs they were written for (testdata/content-by-key.json).
+
+/// The path of a file under `testdata/`, from the workspace root or the package directory.
+priv fn testdata_path(name: str) -> str needs { std.sys.Fs } {
+    for dir in ["libs/bloodcat/testdata", "testdata", "blood/libs/bloodcat/testdata"] {
+        let p = std.path.join(dir, name)
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    name.clone()
+}
+
+priv fn read_testdata(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(testdata_path(name)) ?? []
+}
+
+/// The config JSON the SDKs' tests use for `sdk_key`, parsed.
+priv fn config_for(sdk_key: str) -> Option<Config> needs { std.sys.Fs } {
+    let all = read_testdata("content-by-key.json")
+    let r = try {
+        let raw = std.json.Cursor.new(all.view_of()).field(sdk_key)?.raw()?
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(raw)
+        bytes
+    }
+    let .Some(bytes) = r.ok() else { return .None }
+    (try Config.parse(bytes.view_of())).ok()
+}
+
+priv fn null_or_empty(s: str) -> bool { s.is_empty() || s == "##null##" }
+
+/// Whether `e` served what the matrix expects (`True`/`False`, numbers, text).
+priv fn served_matches(e: Evaluation, expected: str) -> bool {
+    match e.value {
+        .Some(Value.Bool(b)) => expected == (if b { "True" } else { "False" }),
+        .Some(Value.Str(s)) => s == expected,
+        .Some(Value.Int(i)) => (try std.num.parse_i64(expected)).ok() == .Some(i),
+        .Some(Value.Double(d)) => parse_number(expected) == .Some(d),
+        .None => false,
+    }
+}
+
+/// Runs one matrix; returns the number of mismatches (each printed).
+priv fn run_matrix(sdk_key: str, file: str, variation: bool) -> u64 needs { std.sys.Fs } {
+    let .Some(cfg) = config_for(sdk_key) else {
+        let _ = dbg("no config for $sdk_key")
+        return 1
+    }
+    let text = std.text.from_utf8_lossy(read_testdata(file).view_of())
+    let lines = text.lines()
+    if lines.is_empty() { return 1 }
+    let header = lines[0].split(";")
+    let custom_key = header[3].clone()
+    let failures: u64 = 0
+    let checked: u64 = 0
+    for n in 1..lines.len() {
+        let line = lines[n].replace("\r", "")
+        if line.is_empty() { continue }
+        let cols = line.split(";")
+        if cols.len() < header.len() { continue }
+        let user: Option<User> = if cols[0] == "##null##" { .None } else {
+            let u = User.new(if null_or_empty(cols[0]) { "" } else { cols[0] })
+            if !null_or_empty(cols[1]) { u.email = .Some(cols[1].clone()) }
+            if !null_or_empty(cols[2]) { u.country = .Some(cols[2].clone()) }
+            if !null_or_empty(cols[3]) { u.custom.insert(custom_key.clone(), Attr.Text(cols[3].clone())) }
+            .Some(u)
+        }
+        for i in 4..header.len() {
+            let key = header[i].clone()
+            let expected = cols[i].clone()
+            let e = cfg.evaluate(key, .None, user)
+            let ok = if variation { e.variation_id == .Some(expected.clone()) } else { served_matches(e, expected) }
+            checked += 1
+            if !ok {
+                failures += 1
+                let got = if variation { e.variation_id.clone() ?? "<none>" } else { e.value.clone().map { move v => v.to_text() } ?? "<none>" }
+                let _ = dbg("$file line ${n + 1} key $key: expected '$expected', got '$got' (${e.message})")
+            }
+        }
+    }
+    if checked == 0 { return 1 }
+    failures
+}
+
+test "matrix: testmatrix.csv (basic rules, percentages)" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/AG6C1ngVb0CvM07un6JisQ", "testmatrix.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/psuH7BGHoUmdONrzzUOY7A", "testmatrix.csv", false) == 0
+    }
+}
+
+test "matrix: semantic versions" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/iV8vH2MBakKxkFZylxHmTg", "testmatrix_semantic.csv", false) == 0
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/U8nt3zEhDEO5S2ulubCopA", "testmatrix_semantic_2.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/BAr3KgLTP0ObzKnBTo5nhA", "testmatrix_semantic.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/q6jMCFIp-EmuAfnmZhPY7w", "testmatrix_semantic_2.csv", false) == 0
+    }
+}
+
+test "matrix: numbers" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/FCWN-k1dV0iBf8QZrDgjdw", "testmatrix_number.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/uGyK3q9_ckmdxRyI7vjwCw", "testmatrix_number.csv", false) == 0
+    }
+}
+
+test "matrix: sensitive (hashed) comparators" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/-0YmVOUNgEGKkgRF-rU65g", "testmatrix_sensitive.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/qX3TP2dTj06ZpCCT1h_SPA", "testmatrix_sensitive.csv", false) == 0
+    }
+}
+
+test "matrix: segments" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/y_ZB7o-Xb0Swxth-ZlMSeA", "testmatrix_segments_old.csv", false) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/LcYz135LE0qbcacz2mgXnA", "testmatrix_segments_old.csv", false) == 0
+        assert run_matrix("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/h99HYXWWNE2bH8eWyLAVMA", "testmatrix_segments.csv", false) == 0
+    }
+}
+
+test "matrix: AND/OR conditions" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/ByMO9yZNn02kXcm72lnY1A", "testmatrix_and_or.csv", false) == 0
+    }
+}
+
+test "matrix: every v6 comparator" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/OfQqcTjfFUGBwMKqtyEOrQ", "testmatrix_comparators_v6.csv", false) == 0
+    }
+}
+
+test "matrix: prerequisite flags" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg", "testmatrix_prerequisite_flag.csv", false) == 0
+    }
+}
+
+test "matrix: unicode" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/Da6w8dBbmUeMUBhh0iEeQQ", "testmatrix_unicode.csv", false) == 0
+    }
+}
+
+test "matrix: variation IDs" {
+    provide { std.sys.Host } {
+        assert run_matrix("configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/spQnkRTIPEWVivZkWM84lQ", "testmatrix_variationId.csv", true) == 0
+        assert run_matrix("PKDVCLf-Hq-h-kCzMp-L7Q/nQ5qkhRAUEa6beEyyrVLBA", "testmatrix_variationId.csv", true) == 0
+    }
+}

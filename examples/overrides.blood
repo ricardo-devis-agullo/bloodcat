@@ -1,0 +1,17 @@
+/// Local flag overrides only: no SDK key use and no network. `blood run bloodcat_examples.overrides.main`
+namespace bloodcat_examples.overrides
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let values: Vec<(str, bloodcat.Value)> = [
+            ("newCheckout", bloodcat.Value.Bool(true)),
+            ("greeting", bloodcat.Value.Str("Hello from an override")),
+        ]
+        let overrides = bloodcat.FlagOverrides.from_values(values, .LocalOnly)
+        let cfg = overrides.apply(.None) ?? bloodcat.Config.empty()
+        let user: Option<bloodcat.User> = .Some(bloodcat.User.new("user-1"))
+        std.sys.Stdio.eprintln("newCheckout = ${cfg.get_bool("newCheckout", false, user)}")
+        std.sys.Stdio.eprintln("greeting = ${cfg.get_str("greeting", "", user)}")
+        0
+    }
+}

@@ -1,0 +1,134 @@
+/// Seams the client calls out through: events (`Hooks`), an external config cache
+/// (`ConfigCache`) and logging (`std.Log`). Each has a no-op default, so a program only provides
+/// the ones it wants: `provide { MyHooks, MyRedisCache } { .. }`.
+namespace bloodcat
+
+/// What the client knows when it becomes ready (`ClientCacheState`).
+@derive(std.Eq, std.Show, Copy)
+pub enum CacheState {
+    NoFlagData,
+    HasLocalOverrideFlagDataOnly,
+    HasCachedFlagDataOnly,
+    HasUpToDateFlagData,
+}
+
+/// Why a refresh failed (`RefreshErrorCode`).
+@derive(std.Eq, std.Show, Copy)
+pub enum RefreshErrorCode {
+    UnexpectedError,
+    /// The client uses `OverrideBehaviour.LocalOnly`, which makes no HTTP requests.
+    LocalOnlyClient,
+    /// The client is offline (`Client.set_offline`).
+    OfflineClient,
+    HttpRequestFailure,
+    HttpRequestTimeout,
+    InvalidHttpResponseContent,
+    InvalidHttpResponseWhenLocalCacheIsEmpty,
+    InvalidSdkKey,
+    UnexpectedHttpResponse,
+}
+
+/// The result of a refresh (`RefreshResult`).
+@derive(std.Show)
+pub struct RefreshResult {
+    pub error: Option<RefreshErrorCode> = .None
+    pub message: str = ""
+}
+
+pub fn RefreshResult.is_success(r: RefreshResult) -> bool { r.error.is_none() }
+
+/// Client events (the SDKs' `ClientReady`, `ConfigFetched`, `ConfigChanged`, `FlagEvaluated`,
+/// `Error`). Write a `layer` to receive them; the default ignores them.
+pub shareable service Hooks default Hooks.None {
+    /// The client has its first config state (after the first download in auto poll mode).
+    fn client_ready(state: CacheState);
+    /// A download finished (`by_user`: started by `refresh`).
+    fn config_fetched(result: RefreshResult, by_user: bool);
+    /// A new config is in use.
+    fn config_changed(config: Config);
+    /// An evaluation finished.
+    fn flag_evaluated(details: Evaluation);
+    /// An error was logged (`[id] message`).
+    fn error(message: str);
+}
+
+/// Ignores every event.
+pub layer bloodcat.Hooks.None: Hooks {
+    fn client_ready(_state: CacheState) {}
+    fn config_fetched(_result: RefreshResult, _by_user: bool) {}
+    fn config_changed(_config: Config) {}
+    fn flag_evaluated(_details: Evaluation) {}
+    fn error(_message: str) {}
+}
+
+/// An external config cache shared by clients or processes (`IConfigCatCache`): Redis, a file,
+/// a database... Entries use the official key (`cache_key`) and format (`serialize_entry`), so
+/// they interoperate with the official SDKs.
+pub shareable service ConfigCache default ConfigCache.None {
+    fn get(key: str) -> Option<str>;
+    fn set(key: str, value: str);
+}
+
+/// No external cache.
+pub layer bloodcat.ConfigCache.None: ConfigCache {
+    fn get(_key: str) -> Option<str> { .None }
+    fn set(_key: str, _value: str) {}
+}
+
+/// An in-process cache shared by every client under this `provide`.
+pub layer bloodcat.ConfigCache.Memory: ConfigCache {
+    let store: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex(Map.new<str, str>())
+    fn get(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(store, { m => m.lookup(key) })
+    }
+    fn set(key: str, value: str) {
+        std.sync.Shared.with_mutex(store, { mut m => m.insert(key.clone(), value.clone()) })
+    }
+}
+
+/// The official cache key: SHA-1 hex of `<sdkKey>_config_v6.json_v2`.
+pub fn cache_key(sdk_key: str) -> str {
+    let h = std.crypto.sha1(std.bytes.of_str("${sdk_key}_config_v6.json_v2").view_of())
+    let out = std.bytes.Bytes.with_capacity(40)
+    for b in h { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The official cache entry: `<fetch time, Unix ms>\n<ETag>\n<config JSON>`.
+pub fn serialize_entry(fetched_at_ns: i64, etag: Option<str>, json: str) -> str {
+    "${fetched_at_ns / 1_000_000}\n${etag ?? ""}\n$json"
+}
+
+/// A cache entry read back: fetch time (ns), ETag, the config JSON and the parsed config.
+pub struct CacheEntry {
+    pub fetched_at_ns: i64
+    pub etag: Option<str>
+    pub json: str
+    pub config: Config
+}
+
+/// Parses a cache entry; `.None` when it is not in the official format.
+pub fn parse_entry(text: str) -> Option<CacheEntry> {
+    let first = text.find("\n") ?? return .None
+    let second = text.find_from("\n", first + 1) ?? return .None
+    let ms = std.num.parse_i64(text[0..first].clone()) ?? return .None
+    let etag = text[first + 1..second].clone()
+    let json = text[second + 1..text.len()].clone()
+    let config = Config.parse(std.bytes.of_str(json).view_of()) ?? return .None
+    .Some(CacheEntry { fetched_at_ns: ms * 1_000_000, etag: if etag.is_empty() { .None } else { .Some(etag) }, json, config })
+}
+
+/// Sends a log event to `std.Log` (target `bloodcat`, message `[id] text`) when `configured`
+/// allows its level, and errors to `Hooks.error` whatever the level (like the SDKs).
+pub fn emit(e: LogEvent, configured: LogLevel) needs { std.Log, Hooks } {
+    let text = "[${e.event_id}] ${e.message}"
+    if e.level == .Error { Hooks.error(text) }
+    if !configured.allows(e.level) { return }
+    match e.level {
+        LogLevel.Error => std.Log.log(std.log.Level.Error, "bloodcat", text),
+        LogLevel.Warning => std.Log.log(std.log.Level.Warn, "bloodcat", text),
+        LogLevel.Info => std.Log.log(std.log.Level.Info, "bloodcat", text),
+        LogLevel.Debug => std.Log.log(std.log.Level.Debug, "bloodcat", text),
+        LogLevel.Off => {}
+    }
+}

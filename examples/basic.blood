@@ -1,0 +1,32 @@
+/// Download a config and evaluate flags with a user, logging the evaluation like the official SDKs.
+/// `CONFIGCAT_SDK_KEY=<key> blood run bloodcat_examples.basic.main -- <flag key>`
+/// (defaults to a public ConfigCat demo config and its `stringContainsDogDefaultCat` flag).
+namespace bloodcat_examples.basic
+
+/// Prints every client error to stderr.
+pub layer bloodcat_examples.basic.PrintErrors: bloodcat.Hooks needs { std.sys.Stdio } {
+    fn client_ready(state: bloodcat.CacheState) { std.sys.Stdio.eprintln("ready: $state") }
+    fn config_fetched(_result: bloodcat.RefreshResult, _by_user: bool) {}
+    fn config_changed(config: bloodcat.Config) { std.sys.Stdio.eprintln("config with ${config.settings.len()} settings") }
+    fn flag_evaluated(_details: bloodcat.Evaluation) {}
+    fn error(message: str) { std.sys.Stdio.eprintln("error: $message") }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, bloodcat.ConfigCache.None, std.Log.Null, PrintErrors } {
+        let key = std.sys.Env.var("CONFIGCAT_SDK_KEY") ?? "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/AG6C1ngVb0CvM07un6JisQ"
+        let args = std.os.args()
+        let flag = if args.len() > 0 { args[0].clone() } else { "stringContainsDogDefaultCat" }
+        let client = bloodcat.Client.new(bloodcat.Options { sdk_key: key, mode: .LazyLoad(60000), timeout_ms: 10000 })
+        let user: Option<bloodcat.User> = .Some(bloodcat.User.new("user-42").with_email("jane@configcat.com"))
+        let e = client.get_value_details(flag, .None, user)
+        let shown = e.value.clone().map { move v => v.to_text() } ?? "<default>"
+        std.sys.Stdio.eprintln("$flag = $shown (variation ${e.variation_id ?? "-"}, rule ${e.matched_rule.map { move r => "$r" } ?? "-"})")
+        // The same evaluation with the evaluation log the SDKs write at Info level.
+        let .Some(cfg) = client.snapshot().config else { return 1 }
+        let log = bloodcat.EvalLog.at(.Info)
+        let _ = cfg.evaluate_logged(flag, .None, user, mut log)
+        std.sys.Stdio.eprintln(log.lines())
+        0
+    }
+}

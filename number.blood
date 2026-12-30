@@ -1,0 +1,184 @@
+/// Number text conversions the SDKs agree on: numbers become text in their shortest round-trip form
+/// (fixed notation between 1e-6 and 1e21, else `d.ddde+N`), and text becomes a number with `,` or
+/// `.` as the decimal separator.
+namespace bloodcat
+
+priv fn is_digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The shortest round-trip decimal digits of a finite, non-zero `d`: sign, digits (no leading or
+/// trailing zeros) and `n` such that `|d| = 0.digits * 10^n`.
+priv fn decimal_digits(d: f64) -> (bool, str, i64) {
+    let shown = "$d"
+    let b: [u8] = shown
+    let neg = b.len > 0 && b[0] == '-'
+    let digits = std.bytes.Bytes.new()
+    let point: i64 = -1
+    let exp: i64 = 0
+    let i: u64 = if neg { 1 } else { 0 }
+    while i < b.len {
+        let c = b[i]
+        if c == '.' {
+            point = digits.len().to_i64()
+        } else if c == 'e' || c == 'E' {
+            exp = std.num.parse_i64(shown[i + 1..b.len].clone()) ?? 0
+            break
+        } else {
+            digits.push_byte(c)
+        }
+        i += 1
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let raw = digits.view_of()
+    let lead: u64 = 0
+    while lead < raw.len && raw[lead] == '0' { lead += 1 }
+    let end = raw.len
+    while end > lead && raw[end - 1] == '0' { end -= 1 }
+    (neg, std.text.from_utf8_lossy(raw[lead..end]), point - lead.to_i64() + exp)
+}
+
+/// `digits` with the decimal point after `n` digits (padding with zeros either side).
+priv fn fixed(neg: bool, s: str, n: i64) -> str {
+    let k = s.len().to_i64()
+    let out = ""
+    if neg { out.push("-") }
+    if n >= k {
+        out.push(s)
+        for _ in 0..(n - k).to_u64() { out.push("0") }
+    } else if n > 0 {
+        out.push(s[0..n.to_u64()].clone())
+        out.push(".")
+        out.push(s[n.to_u64()..s.len()].clone())
+    } else {
+        out.push("0.")
+        for _ in 0..(0 - n).to_u64() { out.push("0") }
+        out.push(s)
+    }
+    out
+}
+
+/// `d.ddd` then the exponent marker and the exponent (`min_exp_digits` wide).
+priv fn scientific(neg: bool, s: str, n: i64, marker: str, min_exp_digits: u64) -> str {
+    let out = ""
+    if neg { out.push("-") }
+    out.push(s[0..1].clone())
+    if s.len() > 1 {
+        out.push(".")
+        out.push(s[1..s.len()].clone())
+    }
+    let e = n - 1
+    out.push(marker)
+    out.push(if e < 0 { "-" } else { "+" })
+    let digits = "${if e < 0 { 0 - e } else { e }}"
+    for _ in digits.len()..min_exp_digits { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// Formats `d` like the SDKs format a number attribute before a text comparison: fixed notation
+/// between 1e-6 and 1e21, else `d.ddde+N`.
+pub fn format_number(d: f64) -> str {
+    if d != d { return "NaN" }
+    if d == std.f64.INFINITY { return "Infinity" }
+    if d == 0.0 - std.f64.INFINITY { return "-Infinity" }
+    if d == 0.0 { return "0" }
+    let (neg, s, n) = decimal_digits(d)
+    if -6 < n && n <= 21 { return fixed(neg, s, n) }
+    scientific(neg, s, n, "e", 1)
+}
+
+/// Formats `d` like .NET's `double.ToString(InvariantCulture)` (shortest round trip; `E+XX`
+/// from 1e15 and below 1e-5), which is how the reference SDK prints numbers in logs.
+pub fn format_double(d: f64) -> str {
+    if d != d { return "NaN" }
+    if d == std.f64.INFINITY { return "Infinity" }
+    if d == 0.0 - std.f64.INFINITY { return "-Infinity" }
+    if d == 0.0 { return "0" }
+    let (neg, s, n) = decimal_digits(d)
+    if -5 < n && n <= 15 { return fixed(neg, s, n) }
+    scientific(neg, s, n, "E", 2)
+}
+
+/// Unix seconds as `yyyy-MM-ddTHH:mm:ss.fffZ`, or `.None` outside years 1-9999.
+pub fn format_unix_seconds(seconds: f64) -> Option<str> {
+    if seconds != seconds || seconds < -62135596800.0 || seconds >= 253402300800.0 { return .None }
+    let ms_f = seconds * 1000.0
+    let ms_i = ms_f.to_i64()
+    let ms = if ms_i.to_f64() > ms_f { ms_i - 1 } else { ms_i }
+    let day_ms: i64 = 86400000
+    let days = if ms >= 0 { ms / day_ms } else { (ms - day_ms + 1) / day_ms }
+    let rem = ms - days * day_ms
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let out = ""
+    out.push(pad(year, 4))
+    out.push("-")
+    out.push(pad(month, 2))
+    out.push("-")
+    out.push(pad(day, 2))
+    out.push("T")
+    out.push(pad(rem / 3600000, 2))
+    out.push(":")
+    out.push(pad(rem / 60000 % 60, 2))
+    out.push(":")
+    out.push(pad(rem / 1000 % 60, 2))
+    out.push(".")
+    out.push(pad(rem % 1000, 3))
+    out.push("Z")
+    .Some(out)
+}
+
+priv fn pad(v: i64, width: u64) -> str {
+    let s = "$v"
+    let out = ""
+    for _ in s.len()..width { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// Parses a decimal number like `double.TryParse(s.Replace(',', '.'), NumberStyles.Float,
+/// InvariantCulture)`: surrounding whitespace, a sign, a fraction and an exponent, or
+/// `Infinity`, `-Infinity`, `NaN`.
+pub fn parse_number(text: str) -> Option<f64> {
+    let s = text.replace(",", ".").trim()
+    let lower = std.text.ascii_lower_str(s)
+    if lower == "infinity" || lower == "+infinity" { return .Some(std.f64.INFINITY) }
+    if lower == "-infinity" { return .Some(0.0 - std.f64.INFINITY) }
+    if lower == "nan" { return .Some(std.f64.NAN) }
+    let b: [u8] = s
+    let i: u64 = 0
+    if i < b.len && (b[i] == '+' || b[i] == '-') { i += 1 }
+    let int_digits: u64 = 0
+    while i < b.len && is_digit_byte(b[i]) {
+        i += 1
+        int_digits += 1
+    }
+    let frac_digits: u64 = 0
+    if i < b.len && b[i] == '.' {
+        i += 1
+        while i < b.len && is_digit_byte(b[i]) {
+            i += 1
+            frac_digits += 1
+        }
+    }
+    if int_digits + frac_digits == 0 { return .None }
+    if i < b.len && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < b.len && (b[i] == '+' || b[i] == '-') { i += 1 }
+        let exp_digits: u64 = 0
+        while i < b.len && is_digit_byte(b[i]) {
+            i += 1
+            exp_digits += 1
+        }
+        if exp_digits == 0 { return .None }
+    }
+    if i != b.len { return .None }
+    (try std.num.parse_f64(s)).ok()
+}

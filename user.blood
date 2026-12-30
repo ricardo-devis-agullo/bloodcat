@@ -1,0 +1,160 @@
+/// The User Object: who a flag is evaluated for.
+namespace bloodcat
+
+/// A custom attribute value. Numbers and dates convert to text for text comparisons the way
+/// the SDKs do; a `Date` is seconds since the Unix epoch.
+@derive(std.Eq, std.Show)
+pub enum Attr {
+    Text(str),
+    Number(f64),
+    Date(f64),
+    List(Vec<str>),
+}
+
+/// The User Object (`Identifier`, `Email`, `Country` and custom attributes). Custom attributes
+/// named `Identifier`, `Email` or `Country` are ignored, like in the official SDKs.
+pub struct User {
+    pub identifier: str = ""
+    pub email: Option<str> = .None
+    pub country: Option<str> = .None
+    pub custom: Map<str, Attr> = Map.new()
+}
+
+pub fn User.new(identifier: str) -> User { User { identifier: identifier.clone() } }
+
+pub fn User.with_email(move u: User, email: str) -> User {
+    let out = u
+    out.email = .Some(email.clone())
+    out
+}
+
+pub fn User.with_country(move u: User, country: str) -> User {
+    let out = u
+    out.country = .Some(country.clone())
+    out
+}
+
+pub fn User.with(move u: User, name: str, move value: Attr) -> User {
+    let out = u
+    out.custom.insert(name.clone(), value)
+    out
+}
+
+/// The attribute called `name`, or `.None` when the user has none.
+pub fn User.attribute(u: User, name: str) -> Option<Attr> {
+    if name == "Identifier" { return .Some(Attr.Text(u.identifier.clone())) }
+    if name == "Email" { return u.email.clone().map { move e => Attr.Text(e) } }
+    if name == "Country" { return u.country.clone().map { move c => Attr.Text(c) } }
+    u.custom.lookup(name)
+}
+
+/// The user as compact JSON, the way the SDKs print it in evaluation logs: `Identifier`, then
+/// `Email` and `Country` when set, then the custom attributes in insertion order.
+pub fn User.to_json(u: User) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"Identifier\":")
+    push_json_text(mut out, u.identifier)
+    if u.email is .Some(e) {
+        out.push_str(",\"Email\":")
+        push_json_text(mut out, e)
+    }
+    if u.country is .Some(c) {
+        out.push_str(",\"Country\":")
+        push_json_text(mut out, c)
+    }
+    u.custom.for_each { k, v =>
+        if k != "Identifier" && k != "Email" && k != "Country" {
+            out.push_byte(',')
+            push_json_text(mut out, k)
+            out.push_byte(':')
+            match v {
+                Attr.Text(s) => push_json_text(mut out, s),
+                Attr.Number(d) => out.push_str(format_double(d)),
+                Attr.Date(d) => push_json_text(mut out, format_unix_seconds(d) ?? format_double(d)),
+                Attr.List(items) => out.push_str(json_text_list(items)),
+            }
+        }
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The attribute as text, the way the SDKs convert it before text comparisons and hashing.
+pub fn Attr.to_text(a: Attr) -> str {
+    match a {
+        Attr.Text(s) => s.clone(),
+        Attr.Number(d) => format_number(d),
+        Attr.Date(d) => format_number(d),
+        Attr.List(items) => json_text_list(items),
+    }
+}
+
+/// A compact JSON array, escaped like System.Text.Json's relaxed encoder (only `"`, `\` and
+/// control characters).
+pub fn json_text_list(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for s in items {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_text(mut out, s)
+    }
+    out.push_byte(']')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn push_json_text(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let hex: [u8] = HEX
+    out.push_byte('"')
+    for c in b {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 0x08 {
+            out.push_str("\\b")
+        } else if c == 0x0c {
+            out.push_str("\\f")
+        } else if c < 0x20 || c == 0x7f {
+            out.push_str("\\u00")
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// The attribute as a string list: a `List`, or `Text` holding a JSON string array.
+pub fn Attr.to_list(a: Attr) -> Option<Vec<str>> {
+    match a {
+        Attr.List(items) => .Some(items.clone()),
+        Attr.Text(s) => parse_json_text_list(s),
+        _ => .None,
+    }
+}
+
+priv fn parse_json_text_list(s: str) -> Option<Vec<str>> {
+    let r = try {
+        let out: Vec<str> = []
+        let c = std.json.Cursor.new(s)
+        let it = c
+        while (it.next_elem()?) is .Some(e) {
+            if e.kind()? == std.json.Kind.Null { return .None }
+            out.push(e.as_str()?)
+        }
+        out
+    }
+    r.ok()
+}

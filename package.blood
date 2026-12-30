@@ -1,0 +1,9 @@
+/// `bloodcat`: an unofficial, community ConfigCat SDK (config JSON v6) for Blood: download with
+/// redirects, polling modes, an in-memory cache and full flag evaluation. See README.md.
+Package {
+    name: "bloodcat"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

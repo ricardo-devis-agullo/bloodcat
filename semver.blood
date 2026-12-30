@@ -1,0 +1,121 @@
+/// Semantic versions as the ConfigCat .NET SDK reads them (`SemVersion.TryParse(s, strict: true)`):
+/// `MAJOR.MINOR.PATCH[-PRE][+BUILD]`, 32-bit parts, build metadata ignored for precedence.
+namespace bloodcat
+
+pub struct SemVer {
+    pub major: i64
+    pub minor: i64
+    pub patch: i64
+    pub pre: str = ""
+}
+
+priv const I32_MAX: i64 = 2147483647
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_ident(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.'
+}
+
+/// Digits from `at`; returns the value and the index after them, or `.None` when there are no
+/// digits or the number does not fit in an `int`.
+priv fn digits(s: [u8], at: u64) -> Option<(i64, u64)> {
+    let i = at
+    let v: i64 = 0
+    while i < s.len && is_digit(s[i]) {
+        v = v * 10 + (s[i] - '0').to_i64()
+        if v > I32_MAX { return .None }
+        i += 1
+    }
+    if i == at { return .None }
+    .Some((v, i))
+}
+
+/// `[0-9A-Za-z.-]+` from `at` up to `stop` (a byte that ends the part) or the end.
+priv fn ident_run(s: [u8], at: u64, stop: u8) -> Option<u64> {
+    let i = at
+    while i < s.len && s[i] != stop {
+        if !is_ident(s[i]) { return .None }
+        i += 1
+    }
+    if i == at { return .None }
+    .Some(i)
+}
+
+/// Parses a strict semantic version; `.None` when `s` is not one.
+pub fn SemVer.parse(s: str) -> Option<SemVer> {
+    let b: [u8] = s
+    let .Some((major, i)) = digits(b, 0) else { return .None }
+    if i >= b.len || b[i] != '.' { return .None }
+    let .Some((minor, j)) = digits(b, i + 1) else { return .None }
+    if j >= b.len || b[j] != '.' { return .None }
+    let .Some((patch, k)) = digits(b, j + 1) else { return .None }
+    let pre = ""
+    let at = k
+    if at < b.len && b[at] == '-' {
+        let .Some(end) = ident_run(b, at + 1, '+') else { return .None }
+        pre = s[at + 1..end].clone()
+        at = end
+    }
+    if at < b.len && b[at] == '+' {
+        let .Some(end) = ident_run(b, at + 1, 0) else { return .None }
+        at = end
+    }
+    if at != b.len { return .None }
+    .Some(SemVer { major, minor, patch, pre })
+}
+
+/// `int.TryParse` on one prerelease identifier (an optional leading `-`, then digits).
+priv fn ident_number(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len == 0 { return .None }
+    let neg = b[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    let .Some((v, end)) = digits(b, start) else { return .None }
+    if end != b.len { return .None }
+    .Some(if neg { 0 - v } else { v })
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+priv fn cmp_ordinal(a: str, b: str) -> i64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min(x.len, y.len)
+    for i in 0..n {
+        if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } }
+    }
+    cmp_i64(x.len.to_i64(), y.len.to_i64())
+}
+
+priv fn cmp_pre(a: str, b: str) -> i64 {
+    if a.is_empty() && b.is_empty() { return 0 }
+    if a.is_empty() { return 1 }
+    if b.is_empty() { return -1 }
+    let xs = a.split(".")
+    let ys = b.split(".")
+    let n = std.num.min(xs.len(), ys.len())
+    for i in 0..n {
+        let x = xs[i].clone()
+        let y = ys[i].clone()
+        let r = match (ident_number(x), ident_number(y)) {
+            (.Some(p), .Some(q)) => cmp_i64(p, q),
+            (.Some(_), .None) => -1,
+            (.None, .Some(_)) => 1,
+            (.None, .None) => cmp_ordinal(x, y),
+        }
+        if r != 0 { return r }
+    }
+    cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+}
+
+/// Compares by SemVer precedence: negative, zero or positive.
+pub fn SemVer.compare(a: SemVer, b: SemVer) -> i64 {
+    let r = cmp_i64(a.major, b.major)
+    if r != 0 { return r }
+    let r2 = cmp_i64(a.minor, b.minor)
+    if r2 != 0 { return r2 }
+    let r3 = cmp_i64(a.patch, b.patch)
+    if r3 != 0 { return r3 }
+    cmp_pre(a.pre, b.pre)
+}

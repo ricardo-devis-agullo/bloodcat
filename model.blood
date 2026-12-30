@@ -1,0 +1,173 @@
+/// The config JSON v6 model (`config_v6.json`), as ConfigCat's SDKs read it.
+namespace bloodcat
+
+/// A setting's type (`t`): `0` bool, `1` string, `2` int, `3` double.
+@derive(std.Eq, std.Show, Copy)
+pub enum SettingType { Bool, Str, Int, Double, Unknown }
+
+/// A setting value. `Int` holds a whole number (the config JSON's `i`), `Double` a decimal (`d`).
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Bool(bool),
+    Str(str),
+    Int(i64),
+    Double(f64),
+}
+
+pub fn Value.setting_type(v: Value) -> SettingType {
+    match v {
+        Value.Bool(_) => .Bool,
+        Value.Str(_) => .Str,
+        Value.Int(_) => .Int,
+        Value.Double(_) => .Double,
+    }
+}
+
+/// The value as text the way the reference (.NET) SDK prints it in logs: `True`/`False`,
+/// numbers in their shortest round-trip form (`3.1415`, `1E+21`).
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        Value.Bool(b) => if b { "True" } else { "False" },
+        Value.Str(s) => s.clone(),
+        Value.Int(i) => "$i",
+        Value.Double(d) => format_double(d),
+    }
+}
+
+/// Where the SDK should download the config from next (`p.r`).
+@derive(std.Eq, std.Show, Copy)
+pub enum Redirect { No, Should, Force }
+
+/// The `p` block: the base URL to use, how to redirect, and the salt of sensitive comparisons.
+pub struct Preferences {
+    pub base_url: Option<str> = .None
+    pub redirect: Redirect = .No
+    pub salt: Option<str> = .None
+}
+
+/// A served value and its variation ID; `value` is `.None` when it is missing or ambiguous.
+pub struct Served {
+    pub value: Option<Value> = .None
+    pub variation_id: Option<str> = .None
+}
+
+pub struct PercentageOption {
+    pub percentage: u64 = 0
+    pub served: Served = Served {}
+}
+
+/// A comparison value: exactly one of `s`, `d` or `l` (anything else is `Invalid`).
+pub enum Comparand {
+    Missing,
+    Invalid,
+    Text(str),
+    Number(f64),
+    List(Vec<str>),
+}
+
+/// A condition on User Object attributes. `comparator` is the raw operator code (0-35);
+/// `semver`/`semver_list` hold the pre-parsed semantic versions for the semver operators.
+pub struct UserCondition {
+    pub attribute: Option<str> = .None
+    pub comparator: u64 = 255
+    pub comparand: Comparand = .Missing
+    pub semver: Option<SemVer> = .None
+    pub semver_list: Vec<Option<SemVer>> = []
+}
+
+@derive(Copy)
+pub struct SegmentCondition {
+    pub index: Option<u64> = .None
+    pub comparator: u64 = 255
+}
+
+pub struct PrerequisiteCondition {
+    pub key: Option<str> = .None
+    pub comparator: u64 = 255
+    pub value: Option<Value> = .None
+}
+
+pub enum Condition {
+    User(UserCondition),
+    Segment(SegmentCondition),
+    Prerequisite(PrerequisiteCondition),
+    /// None or several of `u`, `s`, `p`.
+    Invalid,
+}
+
+/// What a matching targeting rule serves.
+pub enum Then {
+    Value(Served),
+    Options(Vec<PercentageOption>),
+    Missing,
+}
+
+pub struct TargetingRule {
+    pub conditions: Vec<Condition> = []
+    pub then: Then = .Missing
+}
+
+pub struct Setting {
+    pub setting_type: SettingType = .Unknown
+    /// Which config JSON the setting came from (its salt and segments): `0` is the config's own,
+    /// `n` is `Config.extra[n - 1]` (flag overrides merge settings from other sources).
+    pub origin: u64 = 0
+    pub served: Served = Served {}
+    /// The attribute percentage options hash (`a`); `.None` means `Identifier`.
+    pub percentage_attribute: Option<str> = .None
+    pub rules: Vec<TargetingRule> = []
+    pub options: Vec<PercentageOption> = []
+}
+
+pub struct Segment {
+    pub name: Option<str> = .None
+    /// User conditions only (`Condition.User`).
+    pub conditions: Vec<Condition> = []
+}
+
+/// The salt and segments of a config JSON merged into another one (see `Setting.origin`).
+pub struct Origin {
+    pub salt: Option<str> = .None
+    pub segments: Vec<Segment> = []
+}
+
+/// A parsed config JSON.
+pub struct Config {
+    pub settings: Map<str, Setting>
+    pub segments: Vec<Segment> = []
+    pub preferences: Preferences = Preferences {}
+    pub extra: Vec<Origin> = []
+}
+
+pub fn Config.empty() -> Config { Config { settings: Map.new() } }
+
+/// The salt for sensitive comparisons of settings from `origin`.
+pub fn Config.salt_of(cfg: Config, origin: u64) -> Option<str> {
+    if origin == 0 { return cfg.preferences.salt.clone() }
+    match cfg.extra.get_view(origin - 1) {
+        .Some(o) => o.salt.clone(),
+        .None => .None,
+    }
+}
+
+/// The setting keys in config order.
+pub fn Config.keys(cfg: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in cfg.settings.keys_view() { out.push(k.clone()) }
+    out
+}
+
+/// A copy of `cfg` whose settings are overwritten by `top`'s (same key: `top` wins). `top`'s
+/// settings keep their own salt and segments.
+pub fn Config.merged_with(base: Config, top: Config) -> Config {
+    let out = base.clone()
+    let shift = out.extra.len() + 1
+    out.extra.push(Origin { salt: top.preferences.salt.clone(), segments: top.segments.clone() })
+    for o in top.extra { out.extra.push(o.clone()) }
+    top.settings.for_each { k, v =>
+        let s = v.clone()
+        s.origin = if v.origin == 0 { shift } else { v.origin + shift }
+        out.settings.insert(k.clone(), s)
+    }
+    out
+}

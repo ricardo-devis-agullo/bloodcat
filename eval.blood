@@ -1,0 +1,758 @@
+/// Flag evaluation (config JSON v6), a port of the reference .NET SDK's `RolloutEvaluator`:
+/// targeting rules with user, segment and prerequisite flag conditions, percentage options, the
+/// default value on any error, and the same warnings and evaluation log. Never fails or traps.
+namespace bloodcat
+
+/// Why an evaluation returned the default value (`EvaluationErrorCode`).
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorCode {
+    None,
+    /// An unexpected failure (not produced by this library; kept for parity).
+    UnexpectedError,
+    /// The config JSON is inconsistent (missing values, bad references, dependency cycles...).
+    InvalidConfigModel,
+    /// The default value's type differs from the setting's type.
+    SettingValueTypeMismatch,
+    /// No config JSON is available yet.
+    ConfigJsonNotAvailable,
+    /// The config has no setting with this key.
+    SettingKeyMissing,
+}
+
+/// The result of one evaluation (`EvaluationDetails`): the value (the default on error), the
+/// variation ID, what matched (indexes into the setting's targeting rules and percentage
+/// options; for an option inside a rule both are set), the error, and, from a `Client`, the user
+/// and the config's fetch time.
+pub struct Evaluation {
+    pub key: str
+    /// The served value, or the default; `.None` only when there is no default and it failed.
+    pub value: Option<Value>
+    pub variation_id: Option<str> = .None
+    pub is_default: bool = false
+    pub error: ErrorCode = .None
+    pub message: str = ""
+    pub matched_rule: Option<u64> = .None
+    pub matched_option: Option<u64> = .None
+    /// When the config was downloaded (wall-clock ns; `0` when unknown or local).
+    pub fetch_time_ns: i64 = 0
+    pub user: Option<User> = .None
+}
+
+/// The targeting rule that matched, if any.
+pub fn Evaluation.rule(e: Evaluation, cfg: Config) -> Option<TargetingRule> {
+    let .Some(i) = e.matched_rule else { return .None }
+    let .Some(s) = cfg.settings.get_view(e.key) else { return .None }
+    s.rules.get_cloned(i)
+}
+
+/// The percentage option that matched, if any.
+pub fn Evaluation.option(e: Evaluation, cfg: Config) -> Option<PercentageOption> {
+    let .Some(j) = e.matched_option else { return .None }
+    let .Some(s) = cfg.settings.get_view(e.key) else { return .None }
+    if e.matched_rule is .Some(i) {
+        let .Some(r) = s.rules.get_view(i) else { return .None }
+        if r.then is Then.Options(opts) { return opts.get_cloned(j) }
+        return .None
+    }
+    s.options.get_cloned(j)
+}
+
+/// Collects what evaluations log: warnings while evaluating and, at `Info`, the evaluation log.
+pub struct EvalLog {
+    /// The most detailed level recorded.
+    pub level: LogLevel = .Off
+    pub events: Vec<LogEvent> = []
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv indent: u64 = 0
+    priv building: bool = false
+}
+
+pub fn EvalLog.at(level: LogLevel) -> EvalLog { EvalLog { level } }
+
+pub fn EvalLog.add(mut log: EvalLog, level: LogLevel, event_id: u64, message: str) {
+    if log.level.allows(level) { log.events.push(LogEvent { level, event_id, message: message.clone() }) }
+}
+
+pub fn EvalLog.warns(log: EvalLog) -> bool { log.level.allows(.Warning) }
+
+/// The events as `LEVEL [id] message` lines joined by `\n`.
+pub fn EvalLog.lines(log: EvalLog) -> str {
+    let parts: Vec<str> = []
+    for e in log.events { parts.push(e.format()) }
+    std.text.join(parts, "\n")
+}
+
+priv fn EvalLog.begin(mut log: EvalLog) {
+    log.building = log.level.allows(.Info)
+    log.text.clear()
+    log.indent = 0
+}
+
+priv fn EvalLog.end(mut log: EvalLog) {
+    if !log.building { return }
+    log.building = false
+    let message = std.text.from_utf8_lossy(log.text.view_of())
+    log.events.push(LogEvent { level: .Info, event_id: 5000, message })
+}
+
+priv fn EvalLog.append(mut log: EvalLog, s: str) {
+    if log.building { log.text.push_str(s) }
+}
+
+priv fn EvalLog.new_line(mut log: EvalLog) {
+    if !log.building { return }
+    log.text.push_byte('\n')
+    for _ in 0..log.indent { log.text.push_str("  ") }
+}
+
+priv fn EvalLog.line(mut log: EvalLog, s: str) {
+    log.new_line()
+    log.append(s)
+}
+
+priv fn EvalLog.inc(mut log: EvalLog) { log.indent += 1 }
+
+priv fn EvalLog.dec(mut log: EvalLog) { if log.indent > 0 { log.indent -= 1 } }
+
+priv fn EvalLog.reset_indent(mut log: EvalLog) { log.indent = 0 }
+
+/// A fatal problem in the config: the evaluation returns the default value.
+priv struct Fatal {
+    message: str
+}
+
+/// What a setting evaluated to.
+priv struct Hit {
+    value: Value
+    variation_id: Option<str>
+    rule: Option<u64>
+    option: Option<u64>
+}
+
+/// Per-setting evaluation state (`EvaluateContext`): which "missing" warnings were logged.
+priv struct Ctx {
+    key: str
+    missing_user_logged: bool = false
+    missing_attr_logged: bool = false
+}
+
+priv const IS_ONE_OF: u64 = 0
+priv const IS_NOT_ONE_OF: u64 = 1
+priv const CONTAINS_ANY_OF: u64 = 2
+priv const NOT_CONTAINS_ANY_OF: u64 = 3
+priv const SEMVER_IS_ONE_OF: u64 = 4
+priv const SEMVER_IS_NOT_ONE_OF: u64 = 5
+priv const SEMVER_LESS: u64 = 6
+priv const SEMVER_LESS_EQ: u64 = 7
+priv const SEMVER_GREATER: u64 = 8
+priv const SEMVER_GREATER_EQ: u64 = 9
+priv const NUMBER_EQ: u64 = 10
+priv const NUMBER_NOT_EQ: u64 = 11
+priv const NUMBER_LESS: u64 = 12
+priv const NUMBER_LESS_EQ: u64 = 13
+priv const NUMBER_GREATER: u64 = 14
+priv const NUMBER_GREATER_EQ: u64 = 15
+priv const SENSITIVE_IS_ONE_OF: u64 = 16
+priv const SENSITIVE_IS_NOT_ONE_OF: u64 = 17
+priv const DATE_BEFORE: u64 = 18
+priv const DATE_AFTER: u64 = 19
+priv const SENSITIVE_EQ: u64 = 20
+priv const SENSITIVE_NOT_EQ: u64 = 21
+priv const SENSITIVE_STARTS_WITH: u64 = 22
+priv const SENSITIVE_NOT_STARTS_WITH: u64 = 23
+priv const SENSITIVE_ENDS_WITH: u64 = 24
+priv const SENSITIVE_NOT_ENDS_WITH: u64 = 25
+priv const SENSITIVE_ARRAY_CONTAINS: u64 = 26
+priv const SENSITIVE_ARRAY_NOT_CONTAINS: u64 = 27
+priv const TEXT_EQ: u64 = 28
+priv const TEXT_NOT_EQ: u64 = 29
+priv const STARTS_WITH: u64 = 30
+priv const NOT_STARTS_WITH: u64 = 31
+priv const ENDS_WITH: u64 = 32
+priv const NOT_ENDS_WITH: u64 = 33
+priv const ARRAY_CONTAINS: u64 = 34
+priv const ARRAY_NOT_CONTAINS: u64 = 35
+
+priv const USER_OBJECT_DOCS: str = "Read more: https://configcat.com/docs/advanced/user-object/"
+
+/// Evaluates `key` for `user`. `default` is returned on any error; when it is given, its type
+/// must match the setting's type (`SettingValueTypeMismatch` otherwise). Never fails.
+pub fn Config.evaluate(cfg: Config, key: str, default: Option<Value>, user: Option<User>) -> Evaluation {
+    let log = EvalLog {}
+    cfg.evaluate_logged(key, default, user, mut log)
+}
+
+/// `Config.evaluate` that also records, at `log.level`, the SDKs' warnings, the `[5000]`
+/// evaluation log and the error events (`1001` missing key, `1002` evaluation error).
+pub fn Config.evaluate_logged(cfg: Config, key: str, default: Option<Value>, user: Option<User>, mut log: EvalLog) -> Evaluation {
+    let .Some(setting) = cfg.settings.get_view(key) else {
+        let default_text = default_text_of(default)
+        let keys = available_keys(cfg)
+        let message = "Failed to evaluate setting '$key' (the key was not found in config JSON). Returning the `defaultValue` parameter that you specified in your application: '$default_text'. Available keys: [$keys]."
+        log.add(.Error, 1001, message)
+        return fallback(key, default, user, .SettingKeyMissing, message)
+    }
+    log.begin()
+    if log.building { log.append("Evaluating '$key'") }
+    if log.building {
+        if user is .Some(u) { log.append(" for User '${u.to_json()}'") }
+    }
+    log.inc()
+    let r = try {
+        if default is .Some(d) {
+            let want = d.setting_type()
+            if setting.setting_type != .Unknown && setting.setting_type != want {
+                fail Fatal { message: "The type of a setting must match the type of the specified default value. Setting's type was ${type_name(setting.setting_type)} but the default value's type was ${type_name(want)}. Please use a default value which corresponds to the setting type ${type_name(setting.setting_type)}." }
+            }
+        }
+        let visited: Vec<str> = []
+        evaluate_setting(cfg, key, setting, user, mut visited, mut log)?
+    }
+    match r {
+        .Ok(hit) => {
+            if log.building { log.line("Returning '${hit.value.to_text()}'.") }
+            log.dec()
+            log.end()
+            Evaluation {
+                key: key.clone(),
+                value: .Some(hit.value),
+                variation_id: hit.variation_id,
+                matched_rule: hit.rule,
+                matched_option: hit.option,
+            }
+        }
+        .Err(e) => {
+            let default_text = default_text_of(default)
+            log.reset_indent()
+            log.inc()
+            if log.building { log.line("Returning '$default_text'.") }
+            log.dec()
+            log.end()
+            let mismatch = e.message.starts_with("The type of a setting must match")
+            log.add(.Error, 1002, "Error occurred in the `get_value_details` method while evaluating setting '$key'. Returning the `defaultValue` parameter that you specified in your application: '$default_text'.\n${e.message}")
+            fallback(key, default, user, if mismatch { .SettingValueTypeMismatch } else { .InvalidConfigModel }, e.message)
+        }
+    }
+}
+
+priv fn fallback(key: str, default: Option<Value>, user: Option<User>, error: ErrorCode, message: str) -> Evaluation {
+    let _ = user
+    Evaluation { key: key.clone(), value: default.clone(), is_default: true, error, message: message.clone() }
+}
+
+priv fn default_text_of(default: Option<Value>) -> str {
+    match default {
+        .Some(v) => v.to_text(),
+        .None => "",
+    }
+}
+
+priv fn available_keys(cfg: Config) -> str {
+    let names: Vec<str> = []
+    for k in cfg.settings.keys_view() { names.push("'$k'") }
+    std.text.join(names, ", ")
+}
+
+pub fn type_name(t: SettingType) -> str {
+    match t {
+        SettingType.Bool => "Boolean",
+        SettingType.Str => "String",
+        SettingType.Int => "Int",
+        SettingType.Double => "Double",
+        SettingType.Unknown => "Unknown",
+    }
+}
+
+/// `Config.evaluate` for a bool flag.
+pub fn Config.get_bool(cfg: Config, key: str, default: bool, user: Option<User>) -> bool {
+    let e = cfg.evaluate(key, .Some(Value.Bool(default)), user)
+    if e.value is .Some(Value.Bool(b)) { b } else { default }
+}
+
+/// `Config.evaluate` for a text setting.
+pub fn Config.get_str(cfg: Config, key: str, default: str, user: Option<User>) -> str {
+    let e = cfg.evaluate(key, .Some(Value.Str(default.clone())), user)
+    if e.value is .Some(Value.Str(s)) { s.clone() } else { default.clone() }
+}
+
+/// `Config.evaluate` for a whole-number setting.
+pub fn Config.get_int(cfg: Config, key: str, default: i64, user: Option<User>) -> i64 {
+    let e = cfg.evaluate(key, .Some(Value.Int(default)), user)
+    if e.value is .Some(Value.Int(i)) { i } else { default }
+}
+
+/// `Config.evaluate` for a decimal setting.
+pub fn Config.get_double(cfg: Config, key: str, default: f64, user: Option<User>) -> f64 {
+    let e = cfg.evaluate(key, .Some(Value.Double(default)), user)
+    if e.value is .Some(Value.Double(d)) { d } else { default }
+}
+
+priv fn hit_of(setting: Setting, served: Served, rule: Option<u64>, option: Option<u64>) -> Hit fails { Fatal } {
+    let .Some(v) = served.value.clone() else { fail Fatal { message: "Setting value is missing or invalid." } }
+    if setting.setting_type != .Unknown && v.setting_type() != setting.setting_type {
+        fail Fatal { message: "Setting value is not of the expected type ${type_name(setting.setting_type)}." }
+    }
+    Hit { value: v, variation_id: served.variation_id.clone(), rule, option }
+}
+
+priv fn evaluate_setting(cfg: Config, key: str, setting: Setting, user: Option<User>, mut visited: Vec<str>, mut log: EvalLog) -> Hit fails { Fatal } {
+    let ctx = Ctx { key: key.clone() }
+    if !setting.rules.is_empty() {
+        if eval_rules(cfg, setting, user, mut ctx, mut visited, mut log)? is .Some(hit) { return hit }
+    }
+    if !setting.options.is_empty() {
+        if eval_options(setting, setting.options, user, mut ctx, mut log)? is .Some(j) {
+            if setting.options.get_view(j) is .Some(o) { return hit_of(setting, o.served, .None, .Some(j))? }
+        }
+    }
+    hit_of(setting, setting.served, .None, .None)?
+}
+
+priv fn eval_rules(cfg: Config, setting: Setting, user: Option<User>, mut ctx: Ctx, mut visited: Vec<str>, mut log: EvalLog) -> Option<Hit> fails { Fatal } {
+    log.line("Evaluating targeting rules and applying the first match if any:")
+    for i in 0..setting.rules.len() {
+        let .Some(rule) = setting.rules.get_view(i) else { break }
+        let then_part: Option<str> = .Some(if log.building { then_text(rule.then) } else { "" })
+        let (matched, error) = eval_conditions(cfg, setting.origin, rule.conditions, then_part, ctx.key, user, mut ctx, mut visited, mut log)?
+        if !matched {
+            if error.is_some() {
+                log.inc()
+                log.line(TARGETING_RULE_IGNORED)
+                log.dec()
+            }
+            continue
+        }
+        match rule.then {
+            Then.Value(served) => return .Some(hit_of(setting, served, .Some(i), .None)?),
+            Then.Options(options) => {
+                if options.is_empty() { fail Fatal { message: "Targeting rule THEN part is missing or invalid." } }
+                log.inc()
+                if eval_options(setting, options, user, mut ctx, mut log)? is .Some(j) {
+                    log.dec()
+                    let .Some(o) = options.get_view(j) else { break }
+                    return .Some(hit_of(setting, o.served, .Some(i), .Some(j))?)
+                }
+                log.line(TARGETING_RULE_IGNORED)
+                log.dec()
+            }
+            Then.Missing => fail Fatal { message: "Targeting rule THEN part is missing or invalid." },
+        }
+    }
+    .None
+}
+
+/// The index of the percentage option the user falls into; `.None` without a user or without
+/// the percentage attribute.
+priv fn eval_options(setting: Setting, options: [PercentageOption], user: Option<User>, mut ctx: Ctx, mut log: EvalLog) -> Option<u64> fails { Fatal } {
+    let .Some(u) = user else {
+        log.line("Skipping % options because the User Object is missing.")
+        warn_missing_user(mut ctx, mut log)
+        return .None
+    }
+    let name = setting.percentage_attribute.clone() ?? "Identifier"
+    let .Some(attr) = u.attribute(name) else {
+        log.new_line()
+        if log.building { log.append("Skipping % options because the User.$name attribute is missing.") }
+        if !ctx.missing_attr_logged {
+            if log.warns() { log.add(.Warning, 3003, "Cannot evaluate % options for setting '${ctx.key}' (the User.$name attribute is missing). You should set the User.$name attribute in order to make targeting work properly. $USER_OBJECT_DOCS") }
+            ctx.missing_attr_logged = true
+        }
+        return .None
+    }
+    log.new_line()
+    if log.building { log.append("Evaluating % options based on the User.$name attribute:") }
+    let input = std.bytes.Bytes.new()
+    input.push_str(ctx.key)
+    input.push_str(attr.to_text())
+    let h = std.crypto.sha1(input.view_of())
+    let n = (h[0].to_u64() << 20) | (h[1].to_u64() << 12) | (h[2].to_u64() << 4) | (h[3].to_u64() >> 4)
+    let hash = n % 100
+    log.new_line()
+    if log.building { log.append("- Computing hash in the [0..99] range from User.$name => $hash (this value is sticky and consistent across all SDKs)") }
+    let bucket: u64 = 0
+    for i in 0..options.len {
+        bucket += options[i].percentage
+        if hash < bucket {
+            log.new_line()
+            if log.building { log.append("- Hash value $hash selects % option ${i + 1} (${options[i].percentage}%), '${served_text(options[i].served.value)}'.") }
+            return .Some(i)
+        }
+    }
+    fail Fatal { message: "Sum of percentage option percentages is less than 100." }
+}
+
+priv fn warn_missing_user(mut ctx: Ctx, mut log: EvalLog) {
+    if ctx.missing_user_logged { return }
+    ctx.missing_user_logged = true
+    if log.warns() {
+        log.add(.Warning, 3001, "Cannot evaluate targeting rules and % options for setting '${ctx.key}' (User Object is missing). You should pass a User Object to the evaluation methods like `GetValue()`/`GetValueAsync()` in order to make targeting work properly. $USER_OBJECT_DOCS")
+    }
+}
+
+/// The conditions of a rule (`then` set) or segment (`then` empty), ANDed: whether all hold,
+/// and the error of the condition that could not be evaluated (missing user or attribute...).
+priv fn eval_conditions(cfg: Config, origin: u64, conditions: [Condition], then: Option<str>, salt: str, user: Option<User>, mut ctx: Ctx, mut visited: Vec<str>, mut log: EvalLog) -> (bool, Option<str>) fails { Fatal } {
+    let error: Option<str> = .None
+    let result = true
+    let newline_before_then = false
+    log.line("- ")
+    for i in 0..conditions.len {
+        if i == 0 {
+            log.append("IF ")
+            log.inc()
+        } else {
+            log.inc()
+            log.line("AND ")
+        }
+        let r: bool = match conditions[i] {
+            Condition.User(u) => {
+                let (ok, e) = eval_user_condition(cfg, origin, u, salt, user, mut ctx, mut log)?
+                error = e
+                newline_before_then = conditions.len > 1
+                ok
+            }
+            Condition.Prerequisite(p) => {
+                newline_before_then = true
+                eval_prerequisite(cfg, p, user, mut ctx, mut visited, mut log)?
+            }
+            Condition.Segment(s) => {
+                let (ok, e) = eval_segment(cfg, origin, s, user, mut ctx, mut visited, mut log)?
+                newline_before_then = e.is_none() || e != .Some(MISSING_USER_ERROR) || conditions.len > 1
+                error = e
+                ok
+            }
+            Condition.Invalid => fail Fatal { message: "Condition isn't a type of user, segment, or prerequisite flag condition." },
+        }
+        if then.is_none() || conditions.len > 1 {
+            log.append(if r { " => true" } else { " => false, skipping the remaining AND conditions" })
+        }
+        log.dec()
+        if !r {
+            result = false
+            break
+        }
+    }
+    if then is .Some(t) {
+        log.inc()
+        if newline_before_then { log.new_line() } else { log.append(" ") }
+        log.append("THEN")
+        log.append(t)
+        log.append(" => ")
+        log.append(error.clone() ?? (if result { "MATCH, applying rule" } else { "no match" }))
+        log.dec()
+    }
+    (result, error)
+}
+
+/// The text after `THEN`: ` '<value>'` or ` % options`.
+priv fn then_text(t: Then) -> str {
+    match t {
+        Then.Value(s) => " '${served_text(s.value)}'",
+        Then.Options(o) => if o.is_empty() { " '$INVALID_VALUE'" } else { " % options" },
+        Then.Missing => " '$INVALID_VALUE'",
+    }
+}
+
+priv fn eval_segment(cfg: Config, origin: u64, s: SegmentCondition, user: Option<User>, mut ctx: Ctx, mut visited: Vec<str>, mut log: EvalLog) -> (bool, Option<str>) fails { Fatal } {
+    let segments: [Segment] = if origin == 0 { cfg.segments.view_of() } else {
+        match cfg.extra.get_view(origin - 1) {
+            .Some(o) => o.segments.view_of(),
+            .None => cfg.segments.view_of(),
+        }
+    }
+    let text = if log.building { segment_condition_text(segments, s) } else { "" }
+    log.append(text)
+    if user.is_none() {
+        warn_missing_user(mut ctx, mut log)
+        return (false, .Some(MISSING_USER_ERROR))
+    }
+    let .Some(index) = s.index else { fail Fatal { message: "Segment reference is invalid." } }
+    if index >= segments.len { fail Fatal { message: "Segment reference is invalid." } }
+    let segment = segments[index]
+    let name = segment.name.clone() ?? ""
+    if name.is_empty() { fail Fatal { message: "Segment name is missing." } }
+    log.line("(")
+    log.inc()
+    log.new_line()
+    if log.building { log.append("Evaluating segment '$name':") }
+    let (inside, error) = eval_conditions(cfg, origin, segment.conditions, .None, name, user, mut ctx, mut visited, mut log)?
+    let result = if error.is_some() { false } else if s.comparator == 0 { inside } else if s.comparator == 1 { !inside } else {
+        fail Fatal { message: "Comparison operator is invalid." }
+    }
+    log.line("Segment evaluation result: ")
+    log.append(error.clone() ?? (if inside { "User IS IN SEGMENT" } else { "User IS NOT IN SEGMENT" }))
+    log.append(".")
+    log.line("Condition (")
+    log.append(text)
+    log.append(")")
+    if error.is_none() { log.append(if result { " evaluates to true" } else { " evaluates to false" }) } else { log.append(" failed to evaluate") }
+    log.append(".")
+    log.dec()
+    log.line(")")
+    (result, error)
+}
+
+priv fn eval_prerequisite(cfg: Config, p: PrerequisiteCondition, user: Option<User>, mut ctx: Ctx, mut visited: Vec<str>, mut log: EvalLog) -> bool fails { Fatal } {
+    let text = if log.building { prerequisite_condition_text(cfg, p) } else { "" }
+    log.append(text)
+    let .Some(pkey) = p.key.clone() else { fail Fatal { message: "Prerequisite flag key is missing." } }
+    let .Some(prereq) = cfg.settings.get_view(pkey) else { fail Fatal { message: "Prerequisite flag is missing." } }
+    let .Some(expected) = p.value.clone() else { fail Fatal { message: "Comparison value is missing or invalid." } }
+    let want = expected.setting_type()
+    if prereq.setting_type != .Unknown && prereq.setting_type != want {
+        fail Fatal { message: "Type mismatch between comparison value '${expected.to_text()}' and prerequisite flag '$pkey'." }
+    }
+    // `visited` is the chain of flags whose prerequisites are being evaluated.
+    visited.push(ctx.key.clone())
+    if visited.contains(pkey) {
+        visited.push(pkey.clone())
+        fail Fatal { message: "Circular dependency detected between the following depending flags: ${cycle_text(visited)}." }
+    }
+    log.line("(")
+    log.inc()
+    log.new_line()
+    if log.building { log.append("Evaluating prerequisite flag '$pkey':") }
+    let hit = evaluate_setting(cfg, pkey, prereq, user, mut visited, mut log)?
+    let _ = visited.pop() ?? ""
+    if hit.value.setting_type() != want { fail Fatal { message: "Setting value is not of the expected type ${type_name(want)}." } }
+    let equal = hit.value == expected
+    let result = if p.comparator == 0 { equal } else if p.comparator == 1 { !equal } else {
+        fail Fatal { message: "Comparison operator is invalid." }
+    }
+    log.new_line()
+    if log.building { log.append("Prerequisite flag evaluation result: '${hit.value.to_text()}'.") }
+    log.line("Condition (")
+    log.append(text)
+    log.append(if result { ") evaluates to true." } else { ") evaluates to false." })
+    log.dec()
+    log.line(")")
+    result
+}
+
+priv fn cycle_text(keys: [str]) -> str {
+    let parts: Vec<str> = []
+    for k in keys { parts.push("'$k'") }
+    std.text.join(parts, " -> ")
+}
+
+priv fn missing_value() -> Fatal { Fatal { message: "Comparison value is missing or invalid." } }
+
+priv fn need_text(c: Comparand) -> view str from { c } fails { Fatal } {
+    if c is Comparand.Text(s) { return s }
+    fail missing_value()
+}
+
+priv fn need_list(c: Comparand) -> [str] from { c } fails { Fatal } {
+    if c is Comparand.List(l) { return l.view_of() }
+    fail missing_value()
+}
+
+priv fn need_number(c: Comparand) -> f64 fails { Fatal } {
+    if c is Comparand.Number(d) { return d }
+    fail missing_value()
+}
+
+priv fn list_contains(items: [str], s: str) -> bool {
+    for x in items {
+        if x == s { return true }
+    }
+    false
+}
+
+priv fn need_salt(cfg: Config, origin: u64) -> str fails { Fatal } {
+    let .Some(s) = cfg.salt_of(origin) else { fail Fatal { message: "Config JSON salt is missing." } }
+    s
+}
+
+/// SHA-256 of `value ++ config salt ++ context salt` as lowercase hex.
+priv fn salted_hash(value: [u8], salt: str, context: str) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(value)
+    input.push_str(salt)
+    input.push_str(context)
+    let h = std.crypto.sha256(input.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in h { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_eq(hash: str, item: str) -> bool { std.text.eq_ignore_ascii_case(hash, item) }
+
+/// An attribute that is not text, converted for a text comparison (warning `3005`).
+priv fn attr_text(attr: Attr, c: UserCondition, name: str, ctx: Ctx, mut log: EvalLog) -> str {
+    let text = attr.to_text()
+    if !(attr is Attr.Text(_)) && log.warns() {
+        log.add(.Warning, 3005, "Evaluation of condition (${user_condition_text(c)}) for setting '${ctx.key}' may not produce the expected result (the User.$name attribute is not a string value, thus it was automatically converted to the string value '$text'). Please make sure that using a non-string value was intended.")
+    }
+    text
+}
+
+/// An attribute that does not convert for the operator (warning `3004`).
+priv fn invalid_attr(c: UserCondition, name: str, reason: str, ctx: Ctx, mut log: EvalLog) -> (bool, Option<str>) {
+    if log.warns() {
+        log.add(.Warning, 3004, "Cannot evaluate condition (${user_condition_text(c)}) for setting '${ctx.key}' ($reason). Please check the User.$name attribute and make sure that its value corresponds to the comparison operator.")
+    }
+    (false, .Some("cannot evaluate, the User.$name attribute is invalid ($reason)"))
+}
+
+priv fn attr_display(a: Attr) -> str {
+    match a {
+        Attr.Text(s) => s.clone(),
+        Attr.Number(d) => format_double(d),
+        Attr.Date(d) => format_unix_seconds(d) ?? format_double(d),
+        Attr.List(l) => json_text_list(l),
+    }
+}
+
+/// One user condition: whether it holds, or the error when it cannot be evaluated (no user,
+/// missing or invalid attribute); fails when the condition itself is broken.
+priv fn eval_user_condition(cfg: Config, origin: u64, c: UserCondition, salt: str, user: Option<User>, mut ctx: Ctx, mut log: EvalLog) -> (bool, Option<str>) fails { Fatal } {
+    if log.level.allows(.Info) { log.append(user_condition_text(c)) }
+    let .Some(u) = user else {
+        warn_missing_user(mut ctx, mut log)
+        return (false, .Some(MISSING_USER_ERROR))
+    }
+    let .Some(name) = c.attribute.clone() else { fail Fatal { message: "Comparison attribute name is missing." } }
+    let found = u.attribute(name)
+    let missing = match found {
+        .None => true,
+        .Some(Attr.Text(t)) => t.is_empty(),
+        _ => false,
+    }
+    if missing {
+        if log.warns() {
+            log.add(.Warning, 3003, "Cannot evaluate condition (${user_condition_text(c)}) for setting '${ctx.key}' (the User.$name attribute is missing). You should set the User.$name attribute in order to make targeting work properly. $USER_OBJECT_DOCS")
+        }
+        return (false, .Some("cannot evaluate, the User.$name attribute is missing"))
+    }
+    let .Some(attr) = found else { return (false, .None) }
+    let op = c.comparator
+    if op == TEXT_EQ || op == TEXT_NOT_EQ {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        return ((text == need_text(c.comparand)?) != (op == TEXT_NOT_EQ), .None)
+    }
+    if op == SENSITIVE_EQ || op == SENSITIVE_NOT_EQ {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let config_salt = need_salt(cfg, origin)?
+        let want = need_text(c.comparand)?
+        return (hex_eq(salted_hash(text, config_salt, salt), want) != (op == SENSITIVE_NOT_EQ), .None)
+    }
+    if op == IS_ONE_OF || op == IS_NOT_ONE_OF {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let found_item = list_contains(need_list(c.comparand)?, text)
+        return (found_item != (op == IS_NOT_ONE_OF), .None)
+    }
+    if op == SENSITIVE_IS_ONE_OF || op == SENSITIVE_IS_NOT_ONE_OF {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let config_salt = need_salt(cfg, origin)?
+        let hash = salted_hash(text, config_salt, salt)
+        let hit = for item in need_list(c.comparand)? {
+            if hex_eq(hash, item) { break true }
+        } else { false }
+        return (hit != (op == SENSITIVE_IS_NOT_ONE_OF), .None)
+    }
+    if op == STARTS_WITH || op == NOT_STARTS_WITH || op == ENDS_WITH || op == NOT_ENDS_WITH {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let starts = op == STARTS_WITH || op == NOT_STARTS_WITH
+        let hit = for item in need_list(c.comparand)? {
+            if (starts && text.starts_with(item)) || (!starts && text.ends_with(item)) { break true }
+        } else { false }
+        return (hit != (op == NOT_STARTS_WITH || op == NOT_ENDS_WITH), .None)
+    }
+    if op == SENSITIVE_STARTS_WITH || op == SENSITIVE_NOT_STARTS_WITH || op == SENSITIVE_ENDS_WITH || op == SENSITIVE_NOT_ENDS_WITH {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let config_salt = need_salt(cfg, origin)?
+        let starts = op == SENSITIVE_STARTS_WITH || op == SENSITIVE_NOT_STARTS_WITH
+        let bytes: [u8] = text
+        let hit = for item in need_list(c.comparand)? {
+            let .Some((length, hash)) = split_sliced_hash(item) else { fail missing_value() }
+            if bytes.len < length { continue }
+            let slice: [u8] = if starts { bytes[0..length] } else { bytes[bytes.len - length..bytes.len] }
+            if hex_eq(salted_hash(slice, config_salt, salt), hash) { break true }
+        } else { false }
+        return (hit != (op == SENSITIVE_NOT_STARTS_WITH || op == SENSITIVE_NOT_ENDS_WITH), .None)
+    }
+    if op == CONTAINS_ANY_OF || op == NOT_CONTAINS_ANY_OF {
+        let text = attr_text(attr, c, name, ctx, mut log)
+        let hit = for item in need_list(c.comparand)? {
+            if text.contains(item) { break true }
+        } else { false }
+        return (hit != (op == NOT_CONTAINS_ANY_OF), .None)
+    }
+    if op == SEMVER_IS_ONE_OF || op == SEMVER_IS_NOT_ONE_OF {
+        let .Some(version) = attr_semver(attr) else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid semantic version", ctx, mut log) }
+        let items = need_list(c.comparand)?
+        let hit = false
+        for i in 0..items.len() {
+            if items[i].is_empty() { continue }
+            let .Some(parsed) = c.semver_list.get_cloned(i) else { return (false, .None) }
+            let .Some(other) = parsed else { return (false, .None) }
+            if version.compare(other) == 0 { hit = true }
+        }
+        return (hit != (op == SEMVER_IS_NOT_ONE_OF), .None)
+    }
+    if op >= SEMVER_LESS && op <= SEMVER_GREATER_EQ {
+        let .Some(version) = attr_semver(attr) else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid semantic version", ctx, mut log) }
+        let _ = need_text(c.comparand)?
+        let .Some(other) = c.semver.clone() else { return (false, .None) }
+        let r = version.compare(other)
+        return (if op == SEMVER_LESS { r < 0 } else if op == SEMVER_LESS_EQ { r <= 0 } else if op == SEMVER_GREATER { r > 0 } else { r >= 0 }, .None)
+    }
+    if op >= NUMBER_EQ && op <= NUMBER_GREATER_EQ {
+        let .Some(n) = attr_number(attr, false) else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid decimal number", ctx, mut log) }
+        let m = need_number(c.comparand)?
+        return (if op == NUMBER_EQ { n == m } else if op == NUMBER_NOT_EQ { n != m } else if op == NUMBER_LESS { n < m } else if op == NUMBER_LESS_EQ { n <= m } else if op == NUMBER_GREATER { n > m } else { n >= m }, .None)
+    }
+    if op == DATE_BEFORE || op == DATE_AFTER {
+        let .Some(n) = attr_number(attr, true) else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid Unix timestamp (number of seconds elapsed since Unix epoch)", ctx, mut log) }
+        let m = need_number(c.comparand)?
+        return (if op == DATE_BEFORE { n < m } else { n > m }, .None)
+    }
+    if op == ARRAY_CONTAINS || op == ARRAY_NOT_CONTAINS {
+        let .Some(list) = attr.to_list() else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid string array", ctx, mut log) }
+        let items = need_list(c.comparand)?
+        let hit = for s in list {
+            if list_contains(items, s) { break true }
+        } else { false }
+        return (hit != (op == ARRAY_NOT_CONTAINS), .None)
+    }
+    if op == SENSITIVE_ARRAY_CONTAINS || op == SENSITIVE_ARRAY_NOT_CONTAINS {
+        let .Some(list) = attr.to_list() else { return invalid_attr(c, name, "'${attr_display(attr)}' is not a valid string array", ctx, mut log) }
+        let config_salt = need_salt(cfg, origin)?
+        let items = need_list(c.comparand)?
+        let hit = false
+        for s in list {
+            let hash = salted_hash(s, config_salt, salt)
+            for item in items {
+                if hex_eq(hash, item) { hit = true }
+            }
+            if hit { break }
+        }
+        return (hit != (op == SENSITIVE_ARRAY_NOT_CONTAINS), .None)
+    }
+    fail Fatal { message: "Comparison operator is invalid." }
+}
+
+/// `"<length>_<hash>"` of the sensitive starts/ends-with operators.
+priv fn split_sliced_hash(item: str) -> Option<(u64, str)> {
+    let at = item.find("_") ?? return .None
+    let hash = item[at + 1..item.len()].clone()
+    if hash.is_empty() { return .None }
+    let length = std.num.parse_u64(item[0..at].trim()) ?? return .None
+    .Some((length, hash))
+}
+
+priv fn attr_semver(a: Attr) -> Option<SemVer> {
+    if a is Attr.Text(s) { return SemVer.parse(s.trim()) }
+    .None
+}
+
+/// The attribute as a number; dates count only for the date operators.
+priv fn attr_number(a: Attr, dates: bool) -> Option<f64> {
+    match a {
+        Attr.Number(d) => .Some(d),
+        Attr.Date(d) => if dates { .Some(d) } else { .None },
+        Attr.Text(s) => parse_number(s),
+        Attr.List(_) => .None,
+    }
+}

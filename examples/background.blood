@@ -1,0 +1,28 @@
+/// A client shared by several tasks, polled in the background, with the external cache seam.
+/// `CONFIGCAT_SDK_KEY=<key> blood run bloodcat_examples.background.main`
+namespace bloodcat_examples.background
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, bloodcat.ConfigCache.Memory, std.Log.Null, bloodcat.Hooks.None } {
+        let key = std.sys.Env.var("CONFIGCAT_SDK_KEY") ?? "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/AG6C1ngVb0CvM07un6JisQ"
+        let client = std.sync.Shared.new_mutex(bloodcat.Client.new(bloodcat.Options { sdk_key: key, mode: .AutoPoll(30000) }))
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let poller = fork {
+                let mine = client.share()
+                bloodcat.auto_poll_client(mine, stop)
+                std.sync.Shared.release_mutex(move mine)
+            }
+            // Evaluations read the cache under the lock and never wait for the network.
+            for i in 0..5 {
+                let on = std.sync.Shared.with_mutex(client, { mut c => c.get_bool("boolDefaultTrue", false, .None) })
+                std.sys.Stdio.eprintln("evaluation $i: boolDefaultTrue = $on")
+                std.tasks.sleep(std.time.millis(500)) ?? ()
+            }
+            std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move poller)
+        }
+        std.sync.Shared.release_mutex(move client)
+        0
+    }
+}

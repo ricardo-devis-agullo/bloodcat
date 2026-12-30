@@ -1,0 +1,135 @@
+/// Downloads the config JSON from ConfigCat's CDN like the official SDKs: `If-None-Match` with
+/// the last ETag, the `p` preferences block for base URL changes and redirects (data governance),
+/// and a bounded redirect loop.
+namespace bloodcat
+
+pub const GLOBAL_BASE_URL: str = "https://cdn-global.configcat.com"
+pub const EU_BASE_URL: str = "https://cdn-eu.configcat.com"
+pub const SDK_VERSION: str = "0.1.0"
+
+/// Where configs live: the data governance chosen on the ConfigCat dashboard.
+@derive(std.Eq, std.Show, Copy)
+pub enum DataGovernance { Global, EuOnly }
+
+/// Why a download failed. The last good config stays in use.
+@derive(std.Eq, std.Show, Copy)
+pub enum FetchErrorKind {
+    /// 403/404: the SDK key is wrong or the config was deleted.
+    InvalidSdkKey,
+    /// Any other unexpected status.
+    UnexpectedStatus,
+    /// DNS, TLS or connection errors.
+    Transport,
+    /// The request ran past `timeout_ms`.
+    Timeout,
+    /// A 200 whose body is not a valid config JSON.
+    InvalidBody,
+    /// A 304 when nothing is cached.
+    NotModifiedWithoutCache,
+}
+
+@derive(std.Show)
+pub struct FetchError {
+    pub kind: FetchErrorKind
+    pub status: u16 = 0
+    pub message: str = ""
+}
+
+/// One download: a new config (with its ETag and the JSON text), not modified, or failed.
+pub enum Fetched {
+    Config(Config, Option<str>, str),
+    NotModified,
+    Failed(FetchError),
+}
+
+/// Download state for one SDK key: the base URL (which redirects may change) and the last ETag.
+pub struct Fetcher {
+    pub sdk_key: str
+    pub base_url: str
+    /// A base URL set by the user: `p.r` redirects are ignored unless forced.
+    pub custom: bool
+    pub etag: Option<str> = .None
+    pub timeout_ms: u64 = 5000
+    /// `a` (auto poll), `l` (lazy load) or `m` (manual), sent in the user agent like the SDKs.
+    pub mode_tag: str = "a"
+    /// Set by the last `fetch`: the config asked to redirect elsewhere (`p.r` = should), i.e. the
+    /// data governance setting does not match the dashboard (warning `3002`).
+    pub governance_out_of_sync: bool = false
+    /// Set by the last `fetch`: redirects went round in a loop (error `1104`).
+    pub redirect_loop: bool = false
+}
+
+pub fn Fetcher.new(sdk_key: str, base_url: Option<str>, governance: DataGovernance) -> Fetcher {
+    match base_url {
+        .Some(u) => Fetcher { sdk_key: sdk_key.clone(), base_url: strip_slash(u), custom: true },
+        .None => Fetcher {
+            sdk_key: sdk_key.clone(),
+            base_url: if governance == .EuOnly { EU_BASE_URL } else { GLOBAL_BASE_URL },
+            custom: false,
+        },
+    }
+}
+
+priv fn strip_slash(s: str) -> str {
+    if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// The config URL for the current base URL.
+pub fn Fetcher.url(f: Fetcher) -> str { "${f.base_url}/configuration-files/${f.sdk_key}/config_v6.json" }
+
+priv fn failed(kind: FetchErrorKind, status: u16, message: str) -> Fetched {
+    Fetched.Failed(FetchError { kind, status, message: message.clone() })
+}
+
+/// Downloads the config, following `p` redirects at most twice. `has_cache` says whether a
+/// config is cached (a 304 without one is an error). Never fails: errors are in the result.
+pub fn Fetcher.fetch(mut f: Fetcher, has_cache: bool) -> Fetched needs { http.Client } {
+    f.governance_out_of_sync = false
+    f.redirect_loop = false
+    let r = fetch_following(mut f, has_cache)
+    if r is Fetched.Config(_, etag, _) { f.etag = etag.clone() }
+    r
+}
+
+priv fn fetch_following(mut f: Fetcher, has_cache: bool) -> Fetched needs { http.Client } {
+    for attempt in 0..3 {
+        let agent = "ConfigCat-Blood/${f.mode_tag}-$SDK_VERSION"
+        let req = http.ClientRequest.get(f.url())
+            .with_timeout(http.ClientTimeout { total_ms: f.timeout_ms, connect_ms: f.timeout_ms, headers_ms: f.timeout_ms, idle_ms: f.timeout_ms })
+            .with_max_response_bytes(16 * 1024 * 1024)
+        let built = try {
+            let r = req.with_header("User-Agent", agent)?.with_header("X-ConfigCat-UserAgent", agent)?
+            if f.etag is .Some(tag) { r.with_header("If-None-Match", tag)? } else { r }
+        }
+        let .Ok(request) = built else { return failed(.Transport, 0, "invalid request header") }
+        let resp = http.Client.execute(request) catch { e => {
+            let kind: FetchErrorKind = if e is http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } { .Timeout } else { .Transport }
+            return failed(kind, 0, e.describe())
+        } }
+        if resp.status == 304 {
+            if !has_cache { return failed(.NotModifiedWithoutCache, 304, "304 Not Modified but no config is cached") }
+            return Fetched.NotModified
+        }
+        if resp.status == 403 || resp.status == 404 {
+            return failed(.InvalidSdkKey, resp.status, "the SDK key is invalid or the config was deleted (${resp.status})")
+        }
+        if resp.status != 200 { return failed(.UnexpectedStatus, resp.status, "unexpected response ${resp.status}") }
+        let cfg = Config.parse(resp.bytes()) catch { e => return failed(.InvalidBody, 200, e.message) }
+        let etag = resp.header("ETag")
+        let text = std.text.from_utf8_lossy(resp.bytes())
+        let .Some(next) = cfg.preferences.base_url.clone() else { return Fetched.Config(cfg, etag, text) }
+        let next_url = strip_slash(next)
+        if next_url == f.base_url { return Fetched.Config(cfg, etag, text) }
+        let redirect = cfg.preferences.redirect
+        if f.custom && redirect != .Force { return Fetched.Config(cfg, etag, text) }
+        f.base_url = next_url
+        if redirect == .No { return Fetched.Config(cfg, etag, text) }
+        // `Should`/`Force`: this response is for another region; fetch again from the new URL.
+        if redirect == .Should { f.governance_out_of_sync = true }
+        if attempt == 2 {
+            f.redirect_loop = true
+            return Fetched.Config(cfg, etag, text)
+        }
+    }
+    failed(.UnexpectedStatus, 0, "redirect loop")
+}

@@ -1,0 +1,157 @@
+/// Log events and the evaluation log, in the format of ConfigCat's reference (.NET) SDK: event
+/// IDs, messages and the indented `[5000]` evaluation log text are byte-identical to it.
+namespace bloodcat
+
+/// Log levels, least to most detailed. A logger at a level records that level and all below it.
+@derive(std.Eq, std.Show, Copy)
+pub enum LogLevel { Off, Error, Warning, Info, Debug }
+
+pub fn LogLevel.rank(l: LogLevel) -> u64 {
+    match l {
+        LogLevel.Off => 0,
+        LogLevel.Error => 1,
+        LogLevel.Warning => 2,
+        LogLevel.Info => 3,
+        LogLevel.Debug => 4,
+    }
+}
+
+/// Whether a logger at `configured` records `level`.
+pub fn LogLevel.allows(configured: LogLevel, level: LogLevel) -> bool { level != .Off && level.rank() <= configured.rank() }
+
+/// `ERROR`, `WARNING`, `INFO`, `DEBUG`.
+pub fn LogLevel.name(l: LogLevel) -> str {
+    match l {
+        LogLevel.Off => "OFF",
+        LogLevel.Error => "ERROR",
+        LogLevel.Warning => "WARNING",
+        LogLevel.Info => "INFO",
+        LogLevel.Debug => "DEBUG",
+    }
+}
+
+/// One log event: level, the SDKs' event ID (e.g. `5000` for an evaluation log) and message.
+@derive(std.Eq, std.Show)
+pub struct LogEvent {
+    pub level: LogLevel
+    pub event_id: u64
+    pub message: str
+}
+
+/// `LEVEL [id] message`, the line format of the SDKs' test logs.
+pub fn LogEvent.format(e: LogEvent) -> str { "${e.level.name()} [${e.event_id}] ${e.message}" }
+
+pub const INVALID_ITEM: str = "<invalid item>"
+pub const INVALID_NAME: str = "<invalid name>"
+pub const INVALID_OPERATOR: str = "<invalid operator>"
+pub const INVALID_REFERENCE: str = "<invalid reference>"
+pub const INVALID_VALUE: str = "<invalid value>"
+pub const TARGETING_RULE_IGNORED: str = "The current targeting rule is ignored and the evaluation continues with the next rule."
+pub const MISSING_USER_ERROR: str = "cannot evaluate, User Object is missing"
+priv const STRING_LIST_MAX: u64 = 10
+
+/// The comparator's display text (`IS ONE OF`, `<`, `ARRAY CONTAINS ANY OF`...).
+pub fn comparator_text(op: u64) -> str {
+    if op == 0 || op == 16 || op == 4 { return "IS ONE OF" }
+    if op == 1 || op == 17 || op == 5 { return "IS NOT ONE OF" }
+    if op == 2 { return "CONTAINS ANY OF" }
+    if op == 3 { return "NOT CONTAINS ANY OF" }
+    if op == 6 || op == 12 { return "<" }
+    if op == 7 || op == 13 { return "<=" }
+    if op == 8 || op == 14 { return ">" }
+    if op == 9 || op == 15 { return ">=" }
+    if op == 10 { return "=" }
+    if op == 11 { return "!=" }
+    if op == 18 { return "BEFORE" }
+    if op == 19 { return "AFTER" }
+    if op == 28 || op == 20 { return "EQUALS" }
+    if op == 29 || op == 21 { return "NOT EQUALS" }
+    if op == 30 || op == 22 { return "STARTS WITH ANY OF" }
+    if op == 31 || op == 23 { return "NOT STARTS WITH ANY OF" }
+    if op == 32 || op == 24 { return "ENDS WITH ANY OF" }
+    if op == 33 || op == 25 { return "NOT ENDS WITH ANY OF" }
+    if op == 34 || op == 26 { return "ARRAY CONTAINS ANY OF" }
+    if op == 35 || op == 27 { return "ARRAY NOT CONTAINS ANY OF" }
+    INVALID_OPERATOR
+}
+
+priv fn list_text(items: [str]) -> str {
+    let n = std.num.min(items.len, STRING_LIST_MAX)
+    let out = ""
+    if items.len > 0 {
+        out.push("'")
+        for i in 0..n {
+            if i > 0 { out.push("', '") }
+            out.push(items[i])
+        }
+        out.push("'")
+    }
+    if items.len > STRING_LIST_MAX {
+        let more = items.len - STRING_LIST_MAX
+        out.push(", ... <$more more ${if more == 1 { "value" } else { "values" }}>")
+    }
+    out
+}
+
+/// `User.<attr> <op> <value>` as the SDKs print a user condition.
+pub fn user_condition_text(c: UserCondition) -> str {
+    let name = c.attribute.clone() ?? INVALID_NAME
+    let op = c.comparator
+    let head = "User.$name ${comparator_text(op)} "
+    let list_op = op <= 5 || (op >= 30 && op <= 35)
+    let sensitive_list = op == 16 || op == 17 || (op >= 22 && op <= 27)
+    if list_op || sensitive_list {
+        let .Some(items) = (if c.comparand is Comparand.List(l) { .Some(l.clone()) } else { .None }) else { return "$head'$INVALID_VALUE'" }
+        if sensitive_list {
+            let n = items.len()
+            return "$head[<$n hashed ${if n == 1 { "value" } else { "values" }}>]"
+        }
+        return "$head[${list_text(items)}]"
+    }
+    if op == 6 || op == 7 || op == 8 || op == 9 || op == 28 || op == 29 || op == 20 || op == 21 {
+        let .Some(t) = (if c.comparand is Comparand.Text(t) { .Some(t.clone()) } else { .None }) else { return "$head'$INVALID_VALUE'" }
+        if op == 20 || op == 21 { return "$head'<hashed value>'" }
+        return "$head'$t'"
+    }
+    if (op >= 10 && op <= 15) || op == 18 || op == 19 {
+        let .Some(d) = (if c.comparand is Comparand.Number(d) { .Some(d) } else { .None }) else { return "$head'$INVALID_VALUE'" }
+        if op == 18 || op == 19 {
+            if format_unix_seconds(d) is .Some(date) { return "$head'${format_double(d)}' ($date UTC)" }
+        }
+        return "$head'${format_double(d)}'"
+    }
+    let value: str = match c.comparand {
+        Comparand.Text(t) => t.clone(),
+        Comparand.Number(d) => format_double(d),
+        Comparand.List(l) => json_text_list(l),
+        _ => INVALID_VALUE,
+    }
+    "$head'$value'"
+}
+
+/// `User IS IN SEGMENT '<name>'`.
+pub fn segment_condition_text(segments: [Segment], s: SegmentCondition) -> str {
+    let op = if s.comparator == 0 { "IS IN SEGMENT" } else if s.comparator == 1 { "IS NOT IN SEGMENT" } else { INVALID_OPERATOR }
+    let name: str = match s.index {
+        .Some(i) => if i < segments.len {
+            let n = segments[i].name.clone() ?? ""
+            if n.is_empty() { INVALID_NAME } else { n }
+        } else { INVALID_REFERENCE },
+        .None => INVALID_REFERENCE,
+    }
+    "User $op '$name'"
+}
+
+/// `Flag '<key>' EQUALS '<value>'`.
+pub fn prerequisite_condition_text(cfg: Config, p: PrerequisiteCondition) -> str {
+    let key: str = match p.key {
+        .Some(k) => if cfg.settings.contains(k) { k.clone() } else { INVALID_REFERENCE },
+        .None => INVALID_NAME,
+    }
+    let op = if p.comparator == 0 { "EQUALS" } else if p.comparator == 1 { "NOT EQUALS" } else { INVALID_OPERATOR }
+    let value = p.value.clone().map { move v => v.to_text() } ?? INVALID_VALUE
+    "Flag '$key' $op '$value'"
+}
+
+/// A served value as text, `<invalid value>` when missing.
+pub fn served_text(v: Option<Value>) -> str { v.clone().map { move x => x.to_text() } ?? INVALID_VALUE }

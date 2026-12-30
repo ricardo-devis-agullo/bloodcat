@@ -1,0 +1,559 @@
+/// The client (`ConfigCatClient`): polling modes, refresh, offline/online, flag overrides, a
+/// default user, evaluation details and "get all" helpers, the external cache, hooks and logs.
+/// It is a plain value: one thread at a time; share it with `Shared<Mutex<Client>>` and
+/// [[auto_poll_client]] so downloads run outside the lock.
+namespace bloodcat
+
+/// How the config is kept up to date (intervals in milliseconds).
+@derive(std.Eq, std.Show, Copy)
+pub enum PollingMode {
+    /// Download every `interval` (the SDKs default to 60 s). With [[auto_poll_client]] the
+    /// downloads run in the background; without it, an evaluation that finds the config older
+    /// than the interval downloads first.
+    AutoPoll(u64),
+    /// Download on evaluation when the cached config is older than `ttl` (blocks that evaluation).
+    LazyLoad(u64),
+    /// Download only on `Client.refresh`.
+    Manual,
+}
+
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 60000
+pub const DEFAULT_CACHE_TTL_MS: u64 = 60000
+
+pub struct Options {
+    pub sdk_key: str
+    pub mode: PollingMode = .AutoPoll(DEFAULT_POLL_INTERVAL_MS)
+    /// A proxy or custom CDN; `.None` uses ConfigCat's CDN for `data_governance`.
+    pub base_url: Option<str> = .None
+    pub data_governance: DataGovernance = .Global
+    /// Per-download timeout (the SDKs default to 30 s).
+    pub timeout_ms: u64 = 30000
+    /// Start offline: no downloads until `set_online`.
+    pub offline: bool = false
+    pub default_user: Option<User> = .None
+    pub overrides: Option<FlagOverrides> = .None
+    /// The most detailed level logged to `std.Log` (the SDKs default to `Warning`); `Info`
+    /// builds the evaluation log of every evaluation.
+    pub log_level: LogLevel = .Warning
+}
+
+/// A new [[Fetcher]] for `o`.
+pub fn Options.fetcher(o: Options) -> Fetcher {
+    let f = Fetcher.new(o.sdk_key, o.base_url, o.data_governance)
+    f.timeout_ms = o.timeout_ms
+    f.mode_tag = match o.mode {
+        PollingMode.AutoPoll(_) => "a",
+        PollingMode.LazyLoad(_) => "l",
+        PollingMode.Manual => "m",
+    }
+    f
+}
+
+/// The last good config, when it was downloaded or confirmed (wall-clock ns, `0` = never), its
+/// ETag and JSON text (for the external cache), and the last download error.
+pub struct Cache {
+    pub config: Option<Config> = .None
+    pub fetched_at_ns: i64 = 0
+    pub etag: Option<str> = .None
+    pub json: str = ""
+    pub last_error: Option<FetchError> = .None
+    pub downloads: u64 = 0
+}
+
+/// Applies a download: a new config replaces the cached one; a failure keeps it.
+pub fn Cache.apply(mut c: Cache, move r: Fetched, now_ns: i64) {
+    match move r {
+        Fetched.Config(cfg, etag, json) => {
+            c.config = .Some(cfg)
+            c.etag = etag
+            c.json = json
+            c.fetched_at_ns = now_ns
+            c.last_error = .None
+            c.downloads += 1
+        }
+        Fetched.NotModified => {
+            c.fetched_at_ns = now_ns
+            c.last_error = .None
+        }
+        Fetched.Failed(e) => {
+            // Like the SDKs, an invalid SDK key also counts as a refresh (no flooding).
+            if e.kind == .InvalidSdkKey { c.fetched_at_ns = now_ns }
+            c.last_error = .Some(e)
+        }
+    }
+}
+
+/// Whether the cached config was refreshed within `max_age_ms`.
+pub fn Cache.is_fresh(c: Cache, max_age_ms: u64, now_ns: i64) -> bool {
+    if c.fetched_at_ns == 0 { return false }
+    let age = now_ns - c.fetched_at_ns
+    age >= 0 && age.to_u64() < max_age_ms * 1_000_000
+}
+
+/// Evaluates from the cached config; `ConfigJsonNotAvailable` (and the default) when none.
+pub fn Cache.evaluate(c: Cache, key: str, default: Option<Value>, user: Option<User>) -> Evaluation {
+    let .Some(cfg) = c.config else { return not_available(key, default, user) }
+    let e = cfg.evaluate(key, default, user)
+    e.fetch_time_ns = c.fetched_at_ns
+    e
+}
+
+priv fn not_available(key: str, default: Option<Value>, user: Option<User>) -> Evaluation {
+    let d = default.clone().map { move v => v.to_text() } ?? ""
+    Evaluation {
+        key: key.clone(),
+        value: default.clone(),
+        is_default: true,
+        error: .ConfigJsonNotAvailable,
+        message: "Config JSON is not present when evaluating setting '$key'. Returning the `defaultValue` parameter that you specified in your application: '$d'.",
+        user: user.clone(),
+    }
+}
+
+/// Evaluates from a shared cache; holds its lock only for the evaluation itself.
+pub fn evaluate_shared(cache: std.sync.Shared<std.sync.Mutex<Cache>>, key: str, default: Option<Value>, user: Option<User>) -> Evaluation {
+    std.sync.Shared.with_mutex(cache, { c => c.evaluate(key, default, user) })
+}
+
+/// The minimal auto-poll loop over a shared [[Cache]]: downloads now, then every
+/// `interval_ms`, until `stop` is set (checked every 100 ms; the first download always happens).
+/// Downloads run outside the lock. [[auto_poll_client]] does the same for a full [[Client]].
+pub fn auto_poll(mut fetcher: Fetcher, cache: std.sync.Shared<std.sync.Mutex<Cache>>, interval_ms: u64, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let slices = std.num.max(interval_ms, 1000) / 100
+    while true {
+        let has = std.sync.Shared.with_mutex(cache, { c => c.config.is_some() })
+        let r = fetcher.fetch(has)
+        let now = std.time.wall_ns()
+        std.sync.Shared.with_mutex(cache, { mut c => c.apply(r, now) })
+        for _ in 0..slices {
+            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { break }
+            std.tasks.sleep(std.time.millis(100)) ?? ()
+        }
+        if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { break }
+    }
+}
+
+/// The client.
+pub struct Client {
+    pub options: Options
+    pub fetcher: Fetcher
+    pub cache: Cache = Cache {}
+    pub offline: bool = false
+    pub default_user: Option<User> = .None
+    /// Set by [[auto_poll_client]]: evaluations never download in auto poll mode.
+    pub polled_in_background: bool = false
+    priv started: bool = false
+    priv ready: bool = false
+    priv cache_key: str = ""
+    priv last_entry: str = ""
+}
+
+pub fn Client.new(move options: Options) -> Client {
+    let fetcher = options.fetcher()
+    let offline = options.offline
+    let default_user = options.default_user.clone()
+    let key = cache_key(options.sdk_key)
+    Client { options, fetcher, offline, default_user, cache_key: key }
+}
+
+priv fn Client.local_only(c: Client) -> bool {
+    if c.options.overrides is .Some(o) { return o.behaviour == .LocalOnly }
+    false
+}
+
+priv fn Client.log(c: Client, level: LogLevel, event_id: u64, message: str) needs { std.Log, Hooks } {
+    emit(LogEvent { level, event_id, message: message.clone() }, c.options.log_level)
+}
+
+priv fn Client.state(c: Client) -> CacheState needs { std.sys.Clock } {
+    if c.local_only() { return .HasLocalOverrideFlagDataOnly }
+    if c.cache.config.is_none() { return if c.options.overrides.is_some() { .HasLocalOverrideFlagDataOnly } else { .NoFlagData } }
+    let max_age: u64 = match c.options.mode {
+        PollingMode.AutoPoll(ms) => ms,
+        PollingMode.LazyLoad(ms) => ms,
+        PollingMode.Manual => return .HasCachedFlagDataOnly,
+    }
+    if c.cache.is_fresh(max_age, std.time.wall_ns()) { .HasUpToDateFlagData } else { .HasCachedFlagDataOnly }
+}
+
+priv fn Client.mark_ready(mut c: Client) needs { std.sys.Clock, Hooks } {
+    if c.ready { return }
+    c.ready = true
+    Hooks.client_ready(c.state())
+}
+
+/// Adopts the external cache's entry when it differs from what this client last saw.
+priv fn Client.sync_from_cache(mut c: Client) needs { ConfigCache, Hooks } {
+    let .Some(text) = ConfigCache.get(c.cache_key) else { return }
+    if text == c.last_entry { return }
+    let .Some(entry) = parse_entry(text) else { return }
+    c.last_entry = text
+    if entry.fetched_at_ns <= c.cache.fetched_at_ns { return }
+    let changed = c.cache.json != entry.json
+    c.cache.fetched_at_ns = entry.fetched_at_ns
+    c.cache.etag = entry.etag.clone()
+    c.fetcher.etag = entry.etag.clone()
+    c.cache.json = entry.json.clone()
+    c.cache.config = .Some(entry.config)
+    if changed {
+        if c.cache.config is .Some(cfg) { Hooks.config_changed(cfg) }
+    }
+}
+
+priv fn Client.write_cache(mut c: Client) needs { ConfigCache } {
+    if c.cache.config.is_none() { return }
+    let text = serialize_entry(c.cache.fetched_at_ns, c.cache.etag, c.cache.json)
+    c.last_entry = text.clone()
+    ConfigCache.set(c.cache_key, text)
+}
+
+/// First use: read the external cache, then become ready (auto poll waits for a download).
+priv fn Client.start(mut c: Client) needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    if c.started { return }
+    c.started = true
+    if !c.local_only() { c.sync_from_cache() }
+    let downloads = !c.offline && !c.local_only()
+    if c.options.mode is PollingMode.AutoPoll(ms) {
+        if downloads && !c.polled_in_background && !c.cache.is_fresh(ms, std.time.wall_ns()) {
+            let _ = c.download(false)
+        }
+    }
+    c.mark_ready()
+}
+
+/// Waits for nothing: the state the client would report as ready now (`WaitForReadyAsync`).
+pub fn Client.wait_for_ready(mut c: Client) -> CacheState needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    c.start()
+    c.state()
+}
+
+/// One download: applies it, writes the external cache, logs and raises the events.
+priv fn Client.download(mut c: Client, by_user: bool) -> RefreshResult needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let r = c.fetcher.fetch(c.cache.config.is_some())
+    let fetcher = c.fetcher.clone()
+    c.finish_download(fetcher, r, by_user)
+}
+
+/// Applies a download made outside this client (see [[auto_poll_client]]).
+pub fn Client.finish_download(mut c: Client, move fetcher: Fetcher, move r: Fetched, by_user: bool) -> RefreshResult needs { std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    c.fetcher = fetcher
+    if c.fetcher.governance_out_of_sync {
+        c.log(.Warning, 3002, "The `dataGovernance` parameter specified at the client initialization is not in sync with the preferences on the ConfigCat Dashboard. Read more: https://configcat.com/docs/advanced/data-governance/")
+    }
+    if c.fetcher.redirect_loop {
+        c.log(.Error, 1104, "Redirection loop encountered while trying to fetch config JSON. Please contact us at https://configcat.com/support/")
+    }
+    let result = match r {
+        Fetched.Failed(e) => {
+            let (code, id, message) = failure_details(c, e)
+            c.log(.Error, id, message)
+            RefreshResult { error: .Some(code), message }
+        }
+        _ => RefreshResult {},
+    }
+    let is_new = r is Fetched.Config(_, _, _)
+    let updated = !(r is Fetched.Failed(_))
+    c.cache.apply(r, std.time.wall_ns())
+    if updated { c.write_cache() }
+    Hooks.config_fetched(result, by_user)
+    if is_new {
+        if c.cache.config is .Some(cfg) { Hooks.config_changed(cfg) }
+    }
+    c.mark_ready()
+    result
+}
+
+priv fn mask(sdk_key: str) -> str {
+    let b: [u8] = sdk_key
+    let keep: u64 = 6
+    let out = ""
+    for i in 0..b.len {
+        if i + keep < b.len { out.push("*") } else { out.push(std.text.from_utf8_lossy(b[i..i + 1])) }
+    }
+    out
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 502 { return "Bad Gateway" }
+    if status == 503 { return "Service Unavailable" }
+    if status == 504 { return "Gateway Timeout" }
+    ""
+}
+
+priv fn failure_details(c: Client, e: FetchError) -> (RefreshErrorCode, u64, str) {
+    match e.kind {
+        FetchErrorKind.InvalidSdkKey => (.InvalidSdkKey, 1100, "Your SDK Key seems to be wrong: '${mask(c.options.sdk_key)}'. You can find the valid SDK Key at https://app.configcat.com/sdkkey"),
+        FetchErrorKind.UnexpectedStatus => (.UnexpectedHttpResponse, 1101, "Unexpected HTTP response was received while trying to fetch config JSON: ${e.status} ${reason_phrase(e.status)}"),
+        FetchErrorKind.Timeout => (.HttpRequestTimeout, 1102, "Request timed out while trying to fetch config JSON. Timeout value: ${c.options.timeout_ms}ms"),
+        FetchErrorKind.Transport => (.HttpRequestFailure, 1103, "Unexpected error occurred while trying to fetch config JSON. It is most likely due to a local network issue. Please make sure your application can reach the ConfigCat CDN servers (or your proxy server) over HTTP.\n${e.message}"),
+        FetchErrorKind.InvalidBody => (.InvalidHttpResponseContent, 1105, "Fetching config JSON was successful but the HTTP response content was invalid.\n${e.message}"),
+        FetchErrorKind.NotModifiedWithoutCache => (.InvalidHttpResponseWhenLocalCacheIsEmpty, 1106, "Unexpected HTTP response was received when no config JSON is cached locally: 304 Not Modified"),
+    }
+}
+
+/// Downloads now (`ForceRefresh`).
+pub fn Client.refresh(mut c: Client) -> RefreshResult needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    c.start()
+    if c.local_only() {
+        let message = "Client is configured to use the `LocalOnly` override behavior, thus `refresh()` has no effect."
+        c.log(.Warning, 3202, message)
+        return RefreshResult { error: .Some(.LocalOnlyClient), message }
+    }
+    if c.offline {
+        let message = "Client is in offline mode, it cannot initiate HTTP calls."
+        c.log(.Warning, 3200, message)
+        return RefreshResult { error: .Some(.OfflineClient), message }
+    }
+    c.download(true)
+}
+
+/// Keeps the cache up to date as the polling mode says, then returns the config evaluations use
+/// (with the overrides applied).
+priv fn Client.current(mut c: Client) -> Option<Config> needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    c.start()
+    if !c.local_only() {
+        let now = std.time.wall_ns()
+        let max_age: Option<u64> = match c.options.mode {
+            PollingMode.AutoPoll(ms) => if c.polled_in_background { .None } else { .Some(ms) },
+            PollingMode.LazyLoad(ms) => .Some(ms),
+            PollingMode.Manual => .None,
+        }
+        if max_age is .Some(ms) {
+            if !c.cache.is_fresh(ms, now) {
+                c.sync_from_cache()
+                if !c.cache.is_fresh(ms, now) && !c.offline { let _ = c.download(false) }
+            }
+        } else if c.cache.config.is_none() {
+            c.sync_from_cache()
+        }
+    }
+    match c.options.overrides {
+        .Some(o) => o.apply(c.cache.config),
+        .None => c.cache.config.clone(),
+    }
+}
+
+/// The evaluation details (`GetValueDetails`); `user` `.None` uses the default user.
+pub fn Client.get_value_details(mut c: Client, key: str, default: Option<Value>, user: Option<User>) -> Evaluation needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let cfg = c.current()
+    let who: Option<User> = if user.is_some() { user.clone() } else { c.default_user.clone() }
+    let e = match cfg {
+        .Some(config) => {
+            let log = EvalLog.at(if c.options.log_level.allows(.Error) { c.options.log_level } else { .Error })
+            let r = config.evaluate_logged(key, default, who, mut log)
+            for ev in log.events { emit(ev, c.options.log_level) }
+            r
+        }
+        .None => {
+            let r = not_available(key, default, who)
+            c.log(.Error, 1000, r.message)
+            r
+        }
+    }
+    e.fetch_time_ns = c.cache.fetched_at_ns
+    e.user = who
+    Hooks.flag_evaluated(e)
+    e
+}
+
+/// The value of `key` (`GetValue`), `default` on any error.
+pub fn Client.get_value(mut c: Client, key: str, default: Value, user: Option<User>) -> Value needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let e = c.get_value_details(key, .Some(default.clone()), user)
+    e.value ?? default.clone()
+}
+
+pub fn Client.get_bool(mut c: Client, key: str, default: bool, user: Option<User>) -> bool needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    if c.get_value(key, Value.Bool(default), user) is Value.Bool(b) { b } else { default }
+}
+
+pub fn Client.get_str(mut c: Client, key: str, default: str, user: Option<User>) -> str needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    if c.get_value(key, Value.Str(default.clone()), user) is Value.Str(s) { s.clone() } else { default.clone() }
+}
+
+pub fn Client.get_int(mut c: Client, key: str, default: i64, user: Option<User>) -> i64 needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    if c.get_value(key, Value.Int(default), user) is Value.Int(i) { i } else { default }
+}
+
+pub fn Client.get_double(mut c: Client, key: str, default: f64, user: Option<User>) -> f64 needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    if c.get_value(key, Value.Double(default), user) is Value.Double(d) { d } else { default }
+}
+
+/// Every setting key (`GetAllKeys`); empty without a config.
+pub fn Client.get_all_keys(mut c: Client) -> Vec<str> needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let .Some(cfg) = c.current() else {
+        c.log(.Error, 1000, "Config JSON is not present. Returning empty collection.")
+        return []
+    }
+    cfg.keys()
+}
+
+/// Every setting evaluated for `user` (`GetAllValueDetails`).
+pub fn Client.get_all_value_details(mut c: Client, user: Option<User>) -> Vec<Evaluation> needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let .Some(cfg) = c.current() else {
+        c.log(.Error, 1000, "Config JSON is not present. Returning empty collection.")
+        return []
+    }
+    let who: Option<User> = if user.is_some() { user.clone() } else { c.default_user.clone() }
+    let out: Vec<Evaluation> = []
+    for key in cfg.keys() {
+        let log = EvalLog.at(if c.options.log_level.allows(.Error) { c.options.log_level } else { .Error })
+        let e = cfg.evaluate_logged(key, .None, who, mut log)
+        for ev in log.events { emit(ev, c.options.log_level) }
+        e.fetch_time_ns = c.cache.fetched_at_ns
+        Hooks.flag_evaluated(e)
+        out.push(e)
+    }
+    out
+}
+
+/// Every setting's value for `user` (`GetAllValues`); `.None` for settings that fail.
+pub fn Client.get_all_values(mut c: Client, user: Option<User>) -> Vec<(str, Option<Value>)> needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let out: Vec<(str, Option<Value>)> = []
+    for e in c.get_all_value_details(user) { out.push((e.key.clone(), e.value.clone())) }
+    out
+}
+
+/// The setting key and value that a variation ID belongs to (`GetKeyAndValue`).
+pub fn Client.get_key_and_value(mut c: Client, variation_id: str) -> Option<(str, Value)> needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let .Some(cfg) = c.current() else {
+        c.log(.Error, 1000, "Config JSON is not present. Returning null.")
+        return .None
+    }
+    if cfg.key_and_value(variation_id) is .Some(kv) { return .Some(kv) }
+    c.log(.Error, 2011, "Could not find the setting for the specified variation ID: '$variation_id'.")
+    .None
+}
+
+/// The key and value a variation ID belongs to, in a config.
+pub fn Config.key_and_value(cfg: Config, variation_id: str) -> Option<(str, Value)> {
+    let found: Option<(str, Value)> = .None
+    cfg.settings.for_each { key, s =>
+        if found.is_none() {
+            let id: Option<str> = .Some(variation_id.clone())
+            if s.served.variation_id == id {
+                if s.served.value is .Some(v) { found = .Some((key.clone(), v.clone())) }
+            }
+            for r in s.rules {
+                match r.then {
+                    Then.Value(sv) => if found.is_none() && sv.variation_id == id {
+                        if sv.value is .Some(v) { found = .Some((key.clone(), v.clone())) }
+                    },
+                    Then.Options(opts) => for o in opts {
+                        if found.is_none() && o.served.variation_id == id {
+                            if o.served.value is .Some(v) { found = .Some((key.clone(), v.clone())) }
+                        }
+                    },
+                    Then.Missing => {}
+                }
+            }
+            for o in s.options {
+                if found.is_none() && o.served.variation_id == id {
+                    if o.served.value is .Some(v) { found = .Some((key.clone(), v.clone())) }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Stops downloading (`SetOffline`).
+pub fn Client.set_offline(mut c: Client) needs { std.Log, Hooks } {
+    if c.offline { return }
+    c.offline = true
+    c.log(.Info, 5200, "Switched to OFFLINE mode.")
+}
+
+/// Resumes downloading (`SetOnline`).
+pub fn Client.set_online(mut c: Client) needs { std.Log, Hooks } {
+    if !c.offline { return }
+    c.offline = false
+    c.log(.Info, 5200, "Switched to ONLINE mode.")
+}
+
+pub fn Client.is_offline(c: Client) -> bool { c.offline }
+
+/// The user evaluations use when they get none (`SetDefaultUser`).
+pub fn Client.set_default_user(mut c: Client, move user: User) { c.default_user = .Some(user) }
+
+pub fn Client.clear_default_user(mut c: Client) { c.default_user = .None }
+
+/// Reads the override file again (`FlagOverrides.LocalFile(.., autoReload)` without a watcher).
+pub fn Client.reload_overrides(mut c: Client) -> bool needs { std.sys.Fs, std.Log, Hooks } {
+    let .Some(o) = c.options.overrides.clone() else { return false }
+    let .Some(path) = o.file.clone() else { return false }
+    let fresh = FlagOverrides.from_file(path, o.behaviour) catch { e => {
+        c.log(.Error, 1302, "Failed to read the local config file '$path'.\n${e.message}")
+        return false
+    } }
+    c.options.overrides = .Some(fresh)
+    true
+}
+
+/// The background poller for a shared client: downloads every interval (outside the lock) until
+/// `stop` is set. Evaluations then never download.
+pub fn auto_poll_client(client: std.sync.Shared<std.sync.Mutex<Client>>, stop: std.sync.Atomic<bool>) needs { http.Client, std.sys.Clock, std.tasks.Tasks, Hooks, ConfigCache, std.Log } {
+    let interval = std.sync.Shared.with_mutex(client, { mut c =>
+        c.polled_in_background = true
+        match c.options.mode {
+            PollingMode.AutoPoll(ms) => ms,
+            _ => DEFAULT_POLL_INTERVAL_MS,
+        }
+    })
+    let slices = std.num.max(interval, 1000) / 100
+    while true {
+        // Another process may have refreshed the external cache; skip the download if so.
+        let plan: Option<(Fetcher, bool)> = std.sync.Shared.with_mutex(client, { mut c =>
+            c.start()
+            c.sync_from_cache()
+            if c.offline || c.local_only() || c.cache.is_fresh(interval, std.time.wall_ns()) { .None } else { .Some((c.fetcher.clone(), c.cache.config.is_some())) }
+        })
+        if plan is .Some((f, has)) {
+            let fetcher = f.clone()
+            let r = fetcher.fetch(has)
+            std.sync.Shared.with_mutex(client, { mut c => { let _ = c.finish_download(fetcher, r, false) } })
+        }
+        for _ in 0..slices {
+            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { break }
+            std.tasks.sleep(std.time.millis(100)) ?? ()
+        }
+        if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { break }
+    }
+}
+
+/// A consistent view of the client for synchronous evaluation (`Snapshot`): the config in use
+/// (overrides applied), the default user and the fetch time. Never downloads.
+pub struct Snapshot {
+    pub config: Option<Config>
+    pub default_user: Option<User> = .None
+    pub fetch_time_ns: i64 = 0
+}
+
+/// The client's current state as a [[Snapshot]] (keeps the cache up to date first).
+pub fn Client.snapshot(mut c: Client) -> Snapshot needs { http.Client, std.sys.Clock, Hooks, ConfigCache, std.Log } {
+    let cfg = c.current()
+    Snapshot { config: cfg, default_user: c.default_user.clone(), fetch_time_ns: c.cache.fetched_at_ns }
+}
+
+/// Evaluates from the snapshot; `user` `.None` uses the default user.
+pub fn Snapshot.get_value_details(s: Snapshot, key: str, default: Option<Value>, user: Option<User>) -> Evaluation {
+    let who: Option<User> = if user.is_some() { user.clone() } else { s.default_user.clone() }
+    let e = match s.config {
+        .Some(cfg) => cfg.evaluate(key, default, who),
+        .None => not_available(key, default, who),
+    }
+    e.fetch_time_ns = s.fetch_time_ns
+    e
+}
+
+/// The setting keys of the snapshot.
+pub fn Snapshot.get_all_keys(s: Snapshot) -> Vec<str> {
+    match s.config {
+        .Some(cfg) => cfg.keys(),
+        .None => [],
+    }
+}

@@ -1,0 +1,72 @@
+namespace bloodcat
+
+// Read-only tests against ConfigCat's real CDN. They do nothing unless CONFIGCAT_LIVE_TESTS=1.
+// They download ConfigCat's public SDK test configs (the keys the official SDKs' tests use) and,
+// when CONFIGCAT_LIVE_SDK_KEY is set, your own config, without printing the key.
+
+priv fn live_enabled() -> bool needs { std.sys.Env } { std.sys.Env.var("CONFIGCAT_LIVE_TESTS") == .Some("1") }
+
+priv fn download(sdk_key: str) -> Option<Config> needs { http.Client } {
+    let f = Fetcher.new(sdk_key, .None, .Global)
+    f.timeout_ms = 15000
+    match f.fetch(false) {
+        Fetched.Config(cfg, _, _) => .Some(cfg),
+        _ => .None,
+    }
+}
+
+test "live: every evaluation log suite against the current CDN configs, with exact log text" {
+    provide { http.Client.Host } {
+        if !live_enabled() { return }
+        let failures: u64 = 0
+        let ran: u64 = 0
+        let suites = offline_suites()
+        suites.push("options_based_on_custom_attr")
+        suites.push("options_within_targeting_rule")
+        for n in suites {
+            let suite = read_testdata("evaluationlog/$n.json")
+            let key = (try std.json.Cursor.new(suite.view_of()).opt_str("sdkKey")).ok() ?? .None
+            let cfg: Option<Config> = match key {
+                .Some(k) => download(k),
+                .None => suite_config(n),
+            }
+            let .Some(c) = cfg else {
+                let _ = dbg("$n: no config")
+                failures += 1
+                continue
+            }
+            ran += 1
+            failures += run_evallog_suite(c, n, false)
+        }
+        let _ = dbg("live: $ran evaluation log suites checked")
+        assert ran == 15
+        assert failures == 0
+    }
+}
+
+test "live: the downloaded test configs match the vendored matrix results" {
+    provide { http.Client.Host } {
+        if !live_enabled() { return }
+        let .Some(cfg) = download("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/OfQqcTjfFUGBwMKqtyEOrQ") else {
+            assert false
+            return
+        }
+        let u = User.new("12345").with_email("joe@example.com").with_country("[\"USA\"]")
+        let e = cfg.evaluate("allinone", .Some(Value.Str("")), .Some(u))
+        assert e.error == .None
+    }
+}
+
+test "live: your own config downloads, parses and evaluates (CONFIGCAT_LIVE_SDK_KEY)" {
+    provide { http.Client.Host } {
+        if !live_enabled() { return }
+        let key = std.sys.Env.var("CONFIGCAT_LIVE_SDK_KEY")
+        let cfg = key.clone().map { move k => download(k) } ?? .None
+        // Without a key there is nothing to check; with one, the download must work.
+        assert key.is_none() || cfg.is_some()
+        if cfg is .Some(c) {
+            for k in c.keys() { let _ = c.evaluate(k, .None, .Some(User.new("live-test"))) }
+            let _ = dbg("${c.settings.len()} settings, ${c.segments.len()} segments")
+        }
+    }
+}

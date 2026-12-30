@@ -1,0 +1,133 @@
+namespace bloodcat
+
+// The reference SDK's evaluation log suites (testdata/evaluationlog, MIT, from
+// configcat/.net-sdk): the returned value and the exact log text (warnings, then the `[5000]`
+// evaluation log) of every test. Two suites use a config that is only on the CDN; they run in
+// the opt-in live test (live_tests.blood).
+
+/// A JSON value (`true`, `"x"`, `3`, `3.5`) as a typed [[Value]]: whole numbers that fit in 32
+/// bits are `Int`, like `JsonElement.TryGetInt32` in the .NET tests.
+priv fn json_value(c: std.json.Cursor) -> Option<Value> {
+    let r = try {
+        let k = c.kind()?
+        if k == std.json.Kind.Bool { return .Some(Value.Bool(c.as_bool()?)) }
+        if k == std.json.Kind.Str { return .Some(Value.Str(c.as_str()?)) }
+        if k != std.json.Kind.Number { return .None }
+        let raw = std.text.from_utf8_lossy(c.raw()?)
+        if raw.contains(".") || raw.contains("e") || raw.contains("E") { Value.Double(c.as_f64()?) } else { Value.Int(c.as_i64()?) }
+    }
+    r.ok()
+}
+
+/// A test's `user` object (string values; `Identifier`, `Email`, `Country`, then custom).
+priv fn json_user(c: std.json.Cursor) -> Option<User> {
+    let r = try {
+        let u = User {}
+        let it = c
+        while (it.next_field()?) is .Some(f) {
+            let name = f.key_str()?
+            if name == "Identifier" {
+                u.identifier = f.value.as_str()?
+            } else if name == "Email" {
+                u.email = .Some(f.value.as_str()?)
+            } else if name == "Country" {
+                u.country = .Some(f.value.as_str()?)
+            } else {
+                u.custom.insert(name, Attr.Text(f.value.as_str()?))
+            }
+        }
+        u
+    }
+    r.ok()
+}
+
+priv fn normalize_newlines(s: str) -> str { s.replace("\r\n", "\n").trim_end() }
+
+/// Runs one suite against `cfg`; returns the number of mismatches (each printed).
+/// Tests whose setting postdates the vendored config snapshot (content-by-key.json); the live
+/// test runs them against the current configs.
+priv fn stale_offline(name: str, key: str) -> bool {
+    (name == "segment" && key == "featureWithSegmentTargetingMultipleConditions")
+        || (name == "prerequisite_flag" && key == "dependentFeatureMultipleLevels")
+}
+
+priv fn run_evallog_suite(cfg: Config, name: str, offline: bool) -> u64 needs { std.sys.Fs } {
+    let suite = read_testdata("evaluationlog/$name.json")
+    let r = try {
+        let failures: u64 = 0
+        let tests = std.json.Cursor.new(suite.view_of()).field("tests")?
+        let it = tests
+        while (it.next_elem()?) is .Some(t) {
+            let key = t.field("key")?.as_str()?
+            let default = json_value(t.field("defaultValue")?)
+            let expected = json_value(t.field("returnValue")?)
+            let expected_log_file = t.field("expectedLog")?.as_str()?
+            let user: Option<User> = match t.get_field("user")? {
+                .Some(u) => json_user(u),
+                .None => .None,
+            }
+            if offline && stale_offline(name, key) { continue }
+            let log = EvalLog.at(.Info)
+            let e = cfg.evaluate_logged(key, default, user, mut log)
+            if e.value != expected {
+                failures += 1
+                let _ = dbg("$name $key: expected ${show_value(expected)}, got ${show_value(e.value)} (${e.message})")
+            }
+            let want = normalize_newlines(std.text.from_utf8_lossy(read_testdata("evaluationlog/$name/$expected_log_file").view_of()))
+            let got = normalize_newlines(log.lines())
+            if want != got {
+                failures += 1
+                let _ = dbg("$name/$expected_log_file differs.\n--- expected\n$want\n--- got\n$got")
+            }
+        }
+        failures
+    }
+    r.ok() ?? 1
+}
+
+priv fn show_value(v: Option<Value>) -> str {
+    match v {
+        .Some(x) => "'${x.to_text()}'",
+        .None => "<none>",
+    }
+}
+
+/// The suite's config: its `jsonOverride` file, or its `sdkKey` in content-by-key.json.
+priv fn suite_config(name: str) -> Option<Config> needs { std.sys.Fs } {
+    let suite = read_testdata("evaluationlog/$name.json")
+    let c = std.json.Cursor.new(suite.view_of())
+    let file = (try c.opt_str("jsonOverride")).ok() ?? .None
+    if file is .Some(f) {
+        let bytes = read_testdata("evaluationlog/_overrides/$f")
+        return (try Config.parse(bytes.view_of())).ok()
+    }
+    let key = (try c.opt_str("sdkKey")).ok() ?? .None
+    let .Some(k) = key else { return .None }
+    config_for(k)
+}
+
+priv fn offline_suites() -> Vec<str> {
+    [
+    "simple_value", "1_targeting_rule", "2_targeting_rules", "options_based_on_user_id", "options_after_targeting_rule",
+    "and_rules", "segment", "prerequisite_flag", "comparators", "epoch_date_validation", "number_validation",
+    "semver_validation", "list_truncation",
+    ]
+}
+
+test "evaluation log suites: returned values and exact log text (13 suites with offline configs)" {
+    provide { std.sys.Host } {
+        let ran: u64 = 0
+        let failures: u64 = 0
+        for n in offline_suites() {
+            let .Some(cfg) = suite_config(n) else {
+                let _ = dbg("evaluationlog/$n.json: config not available")
+                failures += 1
+                continue
+            }
+            ran += 1
+            failures += run_evallog_suite(cfg, n, true)
+        }
+        assert ran == 13
+        assert failures == 0
+    }
+}

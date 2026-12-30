@@ -1,0 +1,333 @@
+namespace bloodcat
+
+// The client against `http.Client.Stub` (no network): downloads, ETags, redirects, polling
+// modes, offline/online, overrides, the external cache, hooks, default user and "get all".
+
+priv const KEY: str = "configcat-sdk-1/TEST-KEY-TEST-KEY-TEST/TEST-KEY-TEST-KEY-1234"
+priv const PATH: str = "/configuration-files/configcat-sdk-1/TEST-KEY-TEST-KEY-TEST/TEST-KEY-TEST-KEY-1234/config_v6.json"
+
+priv fn flag_json(value: bool, base: str, redirect: u64) -> str {
+    let v = if value { "true" } else { "false" }
+    """
+    {"p":{"u":"$base","r":$redirect,"s":"salt"},"f":{"flag":{"t":0,"v":{"b":$v},"i":"v1"},"text":{"t":1,"v":{"s":"plain"},"i":"t0","r":[{"c":[{"u":{"a":"Email","c":32,"l":["@example.com"]}}],"s":{"v":{"s":"example"},"i":"t1"}}]},"fakeKey":{"t":0,"v":{"b":false}}}}
+    """
+}
+
+priv fn reply(status: u16, etag: str, body: str) -> http.StubReply {
+    let h = http.ClientHeaders.new()
+    if !etag.is_empty() { h.set("ETag", etag) ?? () }
+    http.StubReply.Ok { status, headers: h, body: std.bytes.of_str(body) }
+}
+
+priv fn route(prefix: str, move r: http.StubReply) -> http.StubRoute {
+    http.StubRoute.any(http.StubMatch.Url { url: "$prefix$PATH" }, r)
+}
+
+priv fn serve(status: u16, etag: str, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.add_route(route(GLOBAL_BASE_URL, reply(status, etag, body)))
+}
+
+/// Records every hook call as a line (`ready HasUpToDateFlagData`, `fetched ok user`, ...).
+pub layer bloodcat.Hooks.Recorded(move events: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Hooks {
+    fn client_ready(state: CacheState) { std.sync.Shared.with_mutex(events, { mut v => v.push("ready $state") }) }
+    fn config_fetched(result: RefreshResult, by_user: bool) {
+        let what = if result.is_success() { "ok" } else { "failed" }
+        std.sync.Shared.with_mutex(events, { mut v => v.push("fetched $what ${if by_user { "user" } else { "auto" }}") })
+    }
+    fn config_changed(config: Config) { std.sync.Shared.with_mutex(events, { mut v => v.push("changed ${config.settings.len()}") }) }
+    fn flag_evaluated(details: Evaluation) { std.sync.Shared.with_mutex(events, { mut v => v.push("evaluated ${details.key}") }) }
+    fn error(message: str) { std.sync.Shared.with_mutex(events, { mut v => v.push("error $message") }) }
+}
+
+priv fn take(events: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(events, { mut v => std.mem.take(mut v) })
+}
+
+test "manual mode: refresh, ETag/304, evaluation details and hooks" {
+    let events = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.Recorded(events.share()) } {
+        serve(200, "\"e1\"", flag_json(true, GLOBAL_BASE_URL, 0))
+        let c = Client.new(Options { sdk_key: KEY, mode: .Manual })
+        let before = c.get_value_details("flag", .Some(Value.Bool(false)), .None)
+        assert before.error == .ConfigJsonNotAvailable
+        assert before.value == .Some(Value.Bool(false))
+        assert c.wait_for_ready() == .NoFlagData
+        assert c.refresh().is_success()
+        assert c.fetcher.etag == .Some("\"e1\"")
+        let e = c.get_value_details("flag", .Some(Value.Bool(false)), .None)
+        assert e.value == .Some(Value.Bool(true))
+        assert e.variation_id == .Some("v1")
+        assert e.fetch_time_ns > 0
+        assert !e.is_default
+        serve(304, "", "")
+        assert c.refresh().is_success()
+        assert c.get_bool("flag", false, .None)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].headers.get("If-None-Match").is_none()
+        assert reqs[1].headers.get("If-None-Match") == .Some("\"e1\"")
+        assert (reqs[1].headers.get("X-ConfigCat-UserAgent") ?? "").starts_with("ConfigCat-Blood/m-")
+    }
+    let got = take(events)
+    std.sync.Shared.release_mutex(move events)
+    let want = [
+        "ready CacheState.NoFlagData",
+        "error [1000] Config JSON is not present when evaluating setting 'flag'. Returning the `defaultValue` parameter that you specified in your application: 'False'.",
+        "evaluated flag", "fetched ok user", "changed 3", "evaluated flag", "fetched ok user", "evaluated flag",
+    ]
+    if got != want { let _ = dbg(got.clone()) }
+    assert got == want
+}
+
+test "failed downloads keep the last good config and log the SDKs' errors" {
+    let events = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.Recorded(events.share()) } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let c = Client.new(Options { sdk_key: KEY, mode: .Manual })
+        let _ = c.refresh()
+        serve(403, "", "")
+        assert c.refresh().error == .Some(RefreshErrorCode.InvalidSdkKey)
+        serve(500, "", "")
+        assert c.refresh().error == .Some(RefreshErrorCode.UnexpectedHttpResponse)
+        serve(200, "", "not json")
+        assert c.refresh().error == .Some(RefreshErrorCode.InvalidHttpResponseContent)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(http.Method.Get, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Header }))
+        assert c.refresh().error == .Some(RefreshErrorCode.HttpRequestTimeout)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(http.Method.Get, http.StubMatch.Any, http.RequestError.Cancelled))
+        assert c.refresh().error == .Some(RefreshErrorCode.HttpRequestFailure)
+        assert c.get_bool("flag", false, .None)
+    }
+    let errors: Vec<str> = take(events).filter { e => e.starts_with("error ") }
+    std.sync.Shared.release_mutex(move events)
+    assert errors.len() == 5
+    assert errors[0] == "error [1100] Your SDK Key seems to be wrong: '${mask(KEY)}'. You can find the valid SDK Key at https://app.configcat.com/sdkkey"
+    assert mask(KEY).ends_with("**Y-1234")
+    assert errors[1] == "error [1101] Unexpected HTTP response was received while trying to fetch config JSON: 500 Internal Server Error"
+    assert errors[2].starts_with("error [1105] Fetching config JSON was successful but the HTTP response content was invalid.")
+    assert errors[3] == "error [1102] Request timed out while trying to fetch config JSON. Timeout value: 30000ms"
+    assert errors[4].starts_with("error [1103] Unexpected error occurred while trying to fetch config JSON.")
+}
+
+test "a 304 with nothing cached is an error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        serve(304, "", "")
+        let f = Fetcher.new(KEY, .None, .Global)
+        assert f.fetch(false) is Fetched.Failed(FetchError { kind: .NotModifiedWithoutCache, .. })
+    }
+}
+
+test "data governance redirects (should/force), custom URLs and redirect loops" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Global answers "should redirect to EU"; EU serves the config.
+        http.ClientStubCtrl.add_route(route(GLOBAL_BASE_URL, reply(200, "", flag_json(false, EU_BASE_URL, 1))))
+        http.ClientStubCtrl.add_route(route(EU_BASE_URL, reply(200, "", flag_json(true, EU_BASE_URL, 0))))
+        let f = Fetcher.new(KEY, .None, .Global)
+        let r = f.fetch(false)
+        assert f.base_url == EU_BASE_URL
+        assert f.governance_out_of_sync
+        if r is Fetched.Config(cfg, _, _) { assert cfg.get_bool("flag", false, .None) } else { assert false }
+        // "No redirect" only changes the URL for the next download.
+        serve(200, "", flag_json(true, EU_BASE_URL, 0))
+        let g = Fetcher.new(KEY, .None, .Global)
+        assert g.fetch(false) is Fetched.Config(_, _, _)
+        assert g.base_url == EU_BASE_URL
+        assert !g.governance_out_of_sync
+        // A custom URL ignores "should" but follows "force".
+        let proxy = "https://proxy.example.test"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(route(proxy, reply(200, "", flag_json(true, EU_BASE_URL, 1))))
+        let h = Fetcher.new(KEY, .Some("https://proxy.example.test/"), .Global)
+        let _ = h.fetch(false)
+        assert h.base_url == proxy
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(route(proxy, reply(200, "", flag_json(false, EU_BASE_URL, 2))))
+        http.ClientStubCtrl.add_route(route(EU_BASE_URL, reply(200, "", flag_json(true, EU_BASE_URL, 0))))
+        let r3 = h.fetch(false)
+        assert h.base_url == EU_BASE_URL
+        if r3 is Fetched.Config(cfg, _, _) { assert cfg.get_bool("flag", false, .None) } else { assert false }
+        // A loop stops after three downloads and keeps the last config.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.add_route(route(GLOBAL_BASE_URL, reply(200, "", flag_json(true, EU_BASE_URL, 2))))
+        http.ClientStubCtrl.add_route(route(EU_BASE_URL, reply(200, "", flag_json(true, GLOBAL_BASE_URL, 2))))
+        let l = Fetcher.new(KEY, .None, .Global)
+        assert l.fetch(false) is Fetched.Config(_, _, _)
+        assert l.redirect_loop
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+    assert Fetcher.new(KEY, .None, .EuOnly).url() == "$EU_BASE_URL$PATH"
+}
+
+test "lazy load downloads when stale; auto poll without a poller downloads on first use; manual never" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.None } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let lazy = Client.new(Options { sdk_key: KEY, mode: .LazyLoad(60000) })
+        assert lazy.get_bool("flag", false, .None)
+        assert lazy.get_bool("flag", false, .None)
+        assert http.ClientStubCtrl.request_count() == 1
+        lazy.cache.fetched_at_ns = 1
+        let _ = lazy.get_bool("flag", false, .None)
+        assert http.ClientStubCtrl.request_count() == 2
+        let auto = Client.new(Options { sdk_key: KEY })
+        assert auto.wait_for_ready() == .HasUpToDateFlagData
+        assert http.ClientStubCtrl.request_count() == 3
+        assert auto.get_bool("flag", false, .None)
+        assert http.ClientStubCtrl.request_count() == 3
+        let manual = Client.new(Options { sdk_key: KEY, mode: .Manual })
+        assert !manual.get_bool("flag", false, .None)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "offline and online" {
+    let events = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.Recorded(events.share()) } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let c = Client.new(Options { sdk_key: KEY, mode: .LazyLoad(60000), offline: true })
+        assert c.is_offline()
+        assert !c.get_bool("flag", false, .None)
+        let r = c.refresh()
+        assert r.error == .Some(RefreshErrorCode.OfflineClient)
+        assert http.ClientStubCtrl.request_count() == 0
+        c.set_online()
+        assert !c.is_offline()
+        assert c.get_bool("flag", false, .None)
+        c.set_offline()
+        c.cache.fetched_at_ns = 1
+        assert c.get_bool("flag", false, .None)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    std.sync.Shared.release_mutex(move events)
+}
+
+test "flag overrides: local only (file, simplified file, values), local over remote, remote over local" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.None } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        for file in ["test_json_complex.json", "test_json_simple.json"] {
+            let o = FlagOverrides.from_file(testdata_path(file), .LocalOnly)?
+            let c = Client.new(Options { sdk_key: KEY, overrides: .Some(o) })
+            assert c.get_bool("enabledFeature", false, .None)
+            assert !c.get_bool("disabledFeature", true, .None)
+            assert c.get_int("intSetting", 0, .None) == 5
+            assert c.get_double("doubleSetting", 0.0, .None) == 3.14
+            assert c.get_str("stringSetting", "", .None) == "test"
+            assert c.refresh().error == .Some(RefreshErrorCode.LocalOnlyClient)
+            assert c.wait_for_ready() == .HasLocalOverrideFlagDataOnly
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+        let values: Vec<(str, Value)> = [("fakeKey", Value.Bool(true)), ("nonexisting", Value.Bool(true))]
+        let local_over = Client.new(Options { sdk_key: KEY, mode: .Manual, overrides: .Some(FlagOverrides.from_values(values, .LocalOverRemote)) })
+        let _ = local_over.refresh()
+        assert local_over.get_bool("fakeKey", false, .None)
+        assert local_over.get_bool("nonexisting", false, .None)
+        assert local_over.get_bool("flag", false, .None)
+        let remote_over = Client.new(Options { sdk_key: KEY, mode: .Manual, overrides: .Some(FlagOverrides.from_values(values, .RemoteOverLocal)) })
+        let _ = remote_over.refresh()
+        assert !remote_over.get_bool("fakeKey", true, .None)
+        assert remote_over.get_bool("nonexisting", false, .None)
+        let missing = Client.new(Options { sdk_key: KEY, mode: .Manual })
+        missing.options.overrides = .Some(FlagOverrides.from_values([], .LocalOnly))
+        assert missing.get_str("stringSetting", "default", .None) == "default"
+        assert (try FlagOverrides.from_file("something-not-existing", .LocalOnly)).is_err()
+    }
+}
+
+test "external cache: official key and format, shared between clients" {
+    assert cache_key("configcat-sdk-1/TEST_KEY-0123456789012/1234567890123456789012") == "f83ba5d45bceb4bb704410f51b704fb6dfa19942"
+    assert cache_key("configcat-sdk-1/TEST_KEY2-123456789012/1234567890123456789012") == "da7bfd8662209c8ed3f9db96daed4f8d91ba5876"
+    assert serialize_entry(1686756435844000000, .Some("test-etag"), "{}") == "1686756435844\ntest-etag\n{}"
+    assert parse_entry("1686756435844\ntest-etag\n{\"f\":{}}") is .Some(_)
+    assert parse_entry("garbage").is_none()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.Memory, Hooks.None } {
+        serve(200, "\"e9\"", flag_json(true, GLOBAL_BASE_URL, 0))
+        let a = Client.new(Options { sdk_key: KEY, mode: .Manual })
+        let _ = a.refresh()
+        let stored = ConfigCache.get(cache_key(KEY)) ?? ""
+        assert stored.contains("\n\"e9\"\n{")
+        // An offline client with no download of its own serves the cached config.
+        let b = Client.new(Options { sdk_key: KEY, mode: .Manual, offline: true })
+        assert b.get_bool("flag", false, .None)
+        assert b.wait_for_ready() == .HasCachedFlagDataOnly
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "default user, get all keys/values/details, key and value by variation ID" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.None } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let c = Client.new(Options { sdk_key: KEY, mode: .Manual, default_user: .Some(User.new("u").with_email("a@example.com")) })
+        let _ = c.refresh()
+        assert c.get_str("text", "", .None) == "example"
+        assert c.get_str("text", "", .Some(User.new("v").with_email("v@other.test"))) == "plain"
+        c.clear_default_user()
+        assert c.get_str("text", "", .None) == "plain"
+        c.set_default_user(User.new("w").with_email("w@example.com"))
+        assert c.get_value_details("text", .None, .None).matched_rule == .Some(0)
+        assert c.get_all_keys() == ["flag", "text", "fakeKey"]
+        let values = c.get_all_values(.None)
+        assert values.len() == 3
+        assert values[1] == ("text", .Some(Value.Str("example")))
+        let details = c.get_all_value_details(.None)
+        assert details[0].variation_id == .Some("v1")
+        assert c.get_key_and_value("t1") == .Some(("text", Value.Str("example")))
+        assert c.get_key_and_value("nope").is_none()
+    }
+}
+
+test "a shared client polled in the background" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.None, std.tasks.Tasks = std.tasks.PoolTasks } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let shared = std.sync.Shared.new_mutex(Client.new(Options { sdk_key: KEY }))
+        // `stop` is already set: the poller downloads once and returns.
+        let stop = std.sync.Atomic.new<bool>(true)
+        scope {
+            let poller = fork {
+                let mine = shared.share()
+                auto_poll_client(mine, stop)
+                std.sync.Shared.release_mutex(move mine)
+            }
+            std.tasks.Task.join_ok(move poller)
+        }
+        let on = std.sync.Shared.with_mutex(shared, { mut c => c.get_bool("flag", false, .None) })
+        assert on
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sync.Shared.release_mutex(move shared)
+    }
+}
+
+test "the minimal shared cache and auto_poll loop" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let cache = std.sync.Shared.new_mutex(Cache {})
+        assert evaluate_shared(cache, "flag", .Some(Value.Bool(false)), .None).error == .ConfigJsonNotAvailable
+        let stop = std.sync.Atomic.new<bool>(true)
+        scope {
+            let poller = fork {
+                let mine = cache.share()
+                let f = Fetcher.new(KEY, .None, .Global)
+                auto_poll(mut f, mine, 60000, stop)
+                std.sync.Shared.release_mutex(move mine)
+            }
+            std.tasks.Task.join_ok(move poller)
+        }
+        assert evaluate_shared(cache, "flag", .Some(Value.Bool(false)), .None).value == .Some(Value.Bool(true))
+        std.sync.Shared.release_mutex(move cache)
+    }
+}
+
+test "snapshots evaluate without downloading" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Host, std.Log.Null, ConfigCache.None, Hooks.None } {
+        serve(200, "", flag_json(true, GLOBAL_BASE_URL, 0))
+        let c = Client.new(Options { sdk_key: KEY, mode: .Manual, default_user: .Some(User.new("u").with_email("a@example.com")) })
+        assert c.snapshot().get_value_details("flag", .None, .None).error == .ConfigJsonNotAvailable
+        let _ = c.refresh()
+        let s = c.snapshot()
+        assert s.get_value_details("text", .Some(Value.Str("")), .None).value == .Some(Value.Str("example"))
+        assert s.get_all_keys().len() == 3
+        assert s.fetch_time_ns > 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

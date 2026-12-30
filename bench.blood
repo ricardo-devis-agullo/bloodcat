@@ -1,0 +1,94 @@
+/// `blood bench -k bloodcat`: evaluation cost for a simple flag, a rule-heavy flag (nine
+/// non-matching targeting rules of different kinds, then a matching one), a percentage option
+/// and a sensitive (hashed) comparison, plus parsing that config.
+namespace bloodcat.bench
+
+priv const SIMPLE: str = """
+    {"p":{"u":"https://cdn-global.configcat.com","r":0,"s":"salt"},"f":{"simple":{"t":0,"v":{"b":true},"i":"a1"}}}
+    """
+
+priv const HEAVY: str = """
+    {"p":{"u":"https://cdn-global.configcat.com","r":0,"s":"salt"},
+     "s":[{"n":"Beta","r":[{"a":"Email","c":2,"l":["@beta.example.com"]}]}],
+     "f":{
+      "heavy":{"t":1,"v":{"s":"default"},"i":"h0","r":[
+        {"c":[{"u":{"a":"Email","c":30,"l":["admin@","root@"]}}],"s":{"v":{"s":"r1"},"i":"h1"}},
+        {"c":[{"u":{"a":"Country","c":0,"l":["Hungary","Germany","France","Spain"]}}],"s":{"v":{"s":"r2"},"i":"h2"}},
+        {"c":[{"u":{"a":"AppVersion","c":6,"s":"1.0.0"}}],"s":{"v":{"s":"r3"},"i":"h3"}},
+        {"c":[{"u":{"a":"Age","c":14,"d":65}}],"s":{"v":{"s":"r4"},"i":"h4"}},
+        {"c":[{"u":{"a":"Roles","c":34,"l":["superuser"]}}],"s":{"v":{"s":"r5"},"i":"h5"}},
+        {"c":[{"s":{"s":0,"c":0}}],"s":{"v":{"s":"r6"},"i":"h6"}},
+        {"c":[{"u":{"a":"Identifier","c":16,"l":["0000000000000000000000000000000000000000000000000000000000000000"]}}],"s":{"v":{"s":"r7"},"i":"h7"}},
+        {"c":[{"u":{"a":"Created","c":18,"d":1000000000}}],"s":{"v":{"s":"r8"},"i":"h8"}},
+        {"c":[{"p":{"f":"simple","c":1,"v":{"b":true}}}],"s":{"v":{"s":"r9"},"i":"h9"}},
+        {"c":[{"u":{"a":"Email","c":32,"l":["@example.com"]}},{"u":{"a":"AppVersion","c":9,"s":"2.0.0"}}],
+         "p":[{"p":50,"v":{"s":"A"},"i":"pa"},{"p":50,"v":{"s":"B"},"i":"pb"}]}
+      ]},
+      "simple":{"t":0,"v":{"b":true},"i":"a1"},
+      "percent":{"t":1,"v":{"s":"x"},"p":[{"p":10,"v":{"s":"a"}},{"p":20,"v":{"s":"b"}},{"p":70,"v":{"s":"c"}}]},
+      "sensitive":{"t":0,"v":{"b":false},"r":[{"c":[{"u":{"a":"Email","c":16,"l":["0000000000000000000000000000000000000000000000000000000000000000"]}}],"s":{"v":{"b":true}}}]}
+     }}
+    """
+
+priv fn config(json: str) -> bloodcat.Config {
+    (try bloodcat.Config.parse(std.bytes.of_str(json).view_of())).ok() ?? bloodcat.Config.empty()
+}
+
+priv fn user() -> bloodcat.User {
+    bloodcat.User.new("user-4711")
+        .with_email("jane.doe@example.com")
+        .with_country("United Kingdom")
+        .with("AppVersion", bloodcat.Attr.Text("2.3.1"))
+        .with("Age", bloodcat.Attr.Number(42.0))
+        .with("Roles", bloodcat.Attr.List(["reader", "writer"]))
+        .with("Created", bloodcat.Attr.Date(1700000000.0))
+}
+
+pub fn bench_simple_flag(mut b: std.perf.Bencher) -> u64 {
+    let cfg = config(SIMPLE)
+    let u: Option<bloodcat.User> = .Some(user())
+    let n: u64 = 0
+    while b.step() {
+        if cfg.get_bool("simple", false, u) { n += 1 }
+    }
+    n
+}
+
+pub fn bench_rule_heavy_flag(mut b: std.perf.Bencher) -> u64 {
+    let cfg = config(HEAVY)
+    let u: Option<bloodcat.User> = .Some(user())
+    let n: u64 = 0
+    while b.step() {
+        n += cfg.get_str("heavy", "", u).len()
+    }
+    n
+}
+
+pub fn bench_percentage_option(mut b: std.perf.Bencher) -> u64 {
+    let cfg = config(HEAVY)
+    let u: Option<bloodcat.User> = .Some(user())
+    let n: u64 = 0
+    while b.step() {
+        n += cfg.get_str("percent", "", u).len()
+    }
+    n
+}
+
+pub fn bench_sensitive_comparison(mut b: std.perf.Bencher) -> u64 {
+    let cfg = config(HEAVY)
+    let u: Option<bloodcat.User> = .Some(user())
+    let n: u64 = 0
+    while b.step() {
+        if !cfg.get_bool("sensitive", true, u) { n += 1 }
+    }
+    n
+}
+
+pub fn bench_parse_config(mut b: std.perf.Bencher) -> u64 {
+    let bytes = std.bytes.of_str(HEAVY)
+    let n: u64 = 0
+    while b.step() {
+        n += (try bloodcat.Config.parse(bytes.view_of())).ok().map { move c => c.settings.len() } ?? 0
+    }
+    n
+}

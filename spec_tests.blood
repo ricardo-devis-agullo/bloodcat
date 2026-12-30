@@ -1,0 +1,296 @@
+namespace bloodcat
+
+// Table tests transcribed from the official SDKs' evaluation tests (configcat/go-sdk
+// eval_test.go and configcat/.net-sdk ConfigV2EvaluationTests.cs, MIT) over the vendored
+// override configs in testdata/.
+
+priv fn testdata_config(name: str) -> Config needs { std.sys.Fs } {
+    (try Config.parse(read_testdata(name).view_of())).ok() ?? Config.empty()
+}
+
+priv fn str_of(e: Evaluation) -> str {
+    if e.value is .Some(Value.Str(s)) { return s.clone() }
+    "<none>"
+}
+
+test "attribute conversion to text (numbers, dates, string arrays)" {
+    provide { std.sys.Host } {
+        let cfg = testdata_config("comparison_attribute_conversion.json")
+        assert !cfg.settings.is_empty()
+        let inf = std.f64.INFINITY
+        let cases: Vec<(str, Attr, str)> = [
+            ("numberToStringConversion", Attr.Number(0.12345), "1"),
+            ("numberToStringConversionInt", Attr.Number(125.0), "4"),
+            ("numberToStringConversionPositiveExp", Attr.Number(-1.23456789e96), "2"),
+            ("numberToStringConversionNegativeExp", Attr.Number(-12345.6789e-100), "4"),
+            ("numberToStringConversionNaN", Attr.Number(std.f64.NAN), "3"),
+            ("numberToStringConversionPositiveInf", Attr.Number(inf), "4"),
+            ("numberToStringConversionNegativeInf", Attr.Number(0.0 - inf), "3"),
+            ("dateToStringConversion", Attr.Date(1680307199.999), "3"),
+            ("dateToStringConversion", Attr.Number(1680307199.999), "3"),
+            ("dateToStringConversionNaN", Attr.Number(std.f64.NAN), "3"),
+            ("dateToStringConversionPositiveInf", Attr.Number(inf), "1"),
+            ("dateToStringConversionNegativeInf", Attr.Number(0.0 - inf), "5"),
+            ("stringArrayToStringConversion", Attr.List(["read", "Write", " eXecute "]), "4"),
+            ("stringArrayToStringConversionEmpty", Attr.List([]), "5"),
+            ("stringArrayToStringConversionSpecialChars", Attr.List(["+<>%\"'\\/\t\r\n"]), "3"),
+            ("stringArrayToStringConversionUnicode", Attr.List(["äöüÄÖÜçéèñışğâ¢™✓😀"]), "2"),
+        ]
+        for c in cases {
+            let (key, attr, want) = c
+            let u = User.new("12345").with("Custom1", attr.clone())
+            let got = str_of(cfg.evaluate(key, .None, .Some(u)))
+            if got != want { let _ = dbg("$key ${attr.to_text()}: expected $want, got $got") }
+            assert got == want
+        }
+    }
+}
+
+priv fn trimming_user(padded: bool) -> User {
+    if padded {
+        return User.new(" 12345 ").with_country("[\" USA \"]").with("Version", Attr.Text(" 1.0.0 ")).with("Number", Attr.Text(" 3 ")).with("Date", Attr.Text(" 1705253400 "))
+    }
+    User.new("12345").with_country("[\"USA\"]").with("Version", Attr.Text("1.0.0")).with("Number", Attr.Text("3")).with("Date", Attr.Text("1705253400"))
+}
+
+test "comparison attributes are trimmed only for semver, number and date operators" {
+    provide { std.sys.Host } {
+        let cfg = testdata_config("comparison_attribute_trimming.json")
+        let no_trim = [
+            "isoneof", "isnotoneof", "isoneofhashed", "isnotoneofhashed", "equalshashed", "notequalshashed",
+            "arraycontainsanyofhashed", "arraynotcontainsanyofhashed", "equals", "notequals", "startwithanyof",
+            "notstartwithanyof", "endswithanyof", "notendswithanyof", "arraycontainsanyof", "arraynotcontainsanyof",
+            "startwithanyofhashed", "notstartwithanyofhashed", "endswithanyofhashed", "notendswithanyofhashed",
+            "containsanyof", "notcontainsanyof",
+        ]
+        for k in no_trim { assert str_of(cfg.evaluate(k, .None, .Some(trimming_user(true)))) == "no trim" }
+        let trimmed: Vec<(str, str)> = [
+            ("semverisoneof", "4 trim"), ("semverisnotoneof", "5 trim"), ("semverless", "6 trim"), ("semverlessequals", "7 trim"),
+            ("semvergreater", "8 trim"), ("semvergreaterequals", "9 trim"), ("numberequals", "10 trim"), ("numbernotequals", "11 trim"),
+            ("numberless", "12 trim"), ("numberlessequals", "13 trim"), ("numbergreater", "14 trim"), ("numbergreaterequals", "15 trim"),
+            ("datebefore", "18 trim"), ("dateafter", "19 trim"),
+        ]
+        for t in trimmed {
+            let (k, want) = t
+            assert str_of(cfg.evaluate(k, .None, .Some(trimming_user(true)))) == want
+        }
+    }
+}
+
+test "comparison values are trimmed only for semver operators" {
+    provide { std.sys.Host } {
+        let cfg = testdata_config("comparison_value_trimming.json")
+        let no_trim = [
+            "isoneof", "isnotoneof", "containsanyof", "notcontainsanyof", "isoneofhashed", "isnotoneofhashed",
+            "equalshashed", "notequalshashed", "arraycontainsanyofhashed", "arraynotcontainsanyofhashed", "equals",
+            "notequals", "startwithanyof", "notstartwithanyof", "endswithanyof", "notendswithanyof",
+            "arraycontainsanyof", "arraynotcontainsanyof", "startwithanyofhashed", "notstartwithanyofhashed",
+            "endswithanyofhashed", "notendswithanyofhashed",
+        ]
+        for k in no_trim { assert str_of(cfg.evaluate(k, .None, .Some(trimming_user(false)))) == "no trim" }
+        let trimmed: Vec<(str, str)> = [
+            ("semverisoneof", "4 trim"), ("semverisnotoneof", "5 trim"), ("semverless", "6 trim"),
+            ("semverlessequals", "7 trim"), ("semvergreater", "8 trim"), ("semvergreaterequals", "9 trim"),
+        ]
+        for t in trimmed {
+            let (k, want) = t
+            assert str_of(cfg.evaluate(k, .None, .Some(trimming_user(false)))) == want
+        }
+    }
+}
+
+test "prerequisite flag: comparison value and flag type must match" {
+    provide { std.sys.Host } {
+        let base = config_for("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg") ?? Config.empty()
+        assert !base.settings.is_empty()
+        let cases: Vec<(str, str, Value, str)> = [
+            ("stringDependsOnBool", "mainBoolFlag", Value.Bool(true), "Dog"),
+            ("stringDependsOnBool", "mainBoolFlag", Value.Bool(false), "Cat"),
+            ("stringDependsOnBool", "mainBoolFlag", Value.Str("1"), "<none>"),
+            ("stringDependsOnBool", "mainBoolFlag", Value.Int(1), "<none>"),
+            ("stringDependsOnString", "mainStringFlag", Value.Str("private"), "Dog"),
+            ("stringDependsOnString", "mainStringFlag", Value.Str("Private"), "Cat"),
+            ("stringDependsOnString", "mainStringFlag", Value.Bool(true), "<none>"),
+            ("stringDependsOnInt", "mainIntFlag", Value.Int(2), "Dog"),
+            ("stringDependsOnInt", "mainIntFlag", Value.Int(1), "Cat"),
+            ("stringDependsOnInt", "mainIntFlag", Value.Str("2"), "<none>"),
+            ("stringDependsOnDouble", "mainDoubleFlag", Value.Double(0.1), "Dog"),
+            ("stringDependsOnDouble", "mainDoubleFlag", Value.Double(0.11), "Cat"),
+            ("stringDependsOnDouble", "mainDoubleFlag", Value.Int(1), "<none>"),
+        ]
+        for c in cases {
+            let (key, prereq, v, want) = c
+            // A local-over-remote override of the prerequisite flag (go-sdk TestCompValMismatch).
+            let remote = config_for("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/JoGwdqJZQ0K2xDy7LnbyOg")
+            let o = FlagOverrides.from_values([(prereq.clone(), v.clone())], .LocalOverRemote)
+            let cfg = o.apply(remote) ?? Config.empty()
+            let e = cfg.evaluate(key, .None, .None)
+            assert str_of(e) == want
+            if want == "<none>" { assert e.error == .InvalidConfigModel }
+        }
+    }
+}
+
+test "circular prerequisite dependencies return the default with the cycle in the message" {
+    provide { std.sys.Host } {
+        let cfg = testdata_config("test_circulardependency_v6.json")
+        let e = cfg.evaluate("key1", .Some(Value.Str("default")), .None)
+        assert e.value == .Some(Value.Str("default"))
+        assert e.error == .InvalidConfigModel
+        assert e.message.contains("Circular dependency detected")
+        assert e.message.contains("'key1' -> 'key1'")
+        let e2 = cfg.evaluate("key2", .Some(Value.Str("default")), .None)
+        assert e2.message.contains("'key2' -> 'key3' -> 'key2'")
+    }
+}
+
+test "segments and flag dependencies from the override files (.NET LocalOnly rows)" {
+    provide { std.sys.Host } {
+        let seg = testdata_config("test_override_segments_v6.json")
+        let john = User.new("1").with_email("john@example.com")
+        let kate = User.new("2").with_email("kate@example.com")
+        assert seg.evaluate("developerAndBetaUserSegment", .None, .Some(john)).value == .Some(Value.Bool(true))
+        assert seg.evaluate("developerAndBetaUserSegment", .None, .Some(kate.clone())).value == .Some(Value.Bool(false))
+        assert seg.evaluate("notDeveloperAndNotBetaUserSegment", .None, .Some(kate)).value == .None
+        // `stringDependsOnInt` depends on `mainIntFlag`, which the override file lacks.
+        let dep = testdata_config("test_override_flagdependency_v6.json")
+        let e = dep.evaluate("stringDependsOnInt", .None, .Some(User.new("1").with_email("john@sensitivecompany.com")))
+        assert e.value == .None
+        assert e.error == .InvalidConfigModel
+        assert dep.get_str("mainStringFlag", "", .None) == "private"
+    }
+}
+
+/// A config with one string setting whose single rule tests `Identifier` with `op` and the
+/// comparison value members `comparand` (e.g. `"s":"1.0.0"`; empty for none).
+priv fn one_rule(attribute: str, op: u64, comparand: str) -> Config {
+    let sep = if comparand.is_empty() { "" } else { "," }
+    let json = """
+        {"p":{"s":"salt"},"f":{"key":{"t":1,"v":{"s":"false"},"r":[{"c":[{"u":{"a":"$attribute","c":$op$sep$comparand}}],"s":{"v":{"s":"true"},"i":"test"}}]}}}
+        """
+    (try Config.parse(std.bytes.of_str(json).view_of())).ok() ?? Config.empty()
+}
+
+priv fn matches(attribute: str, value: Attr, op: u64, comparand: str) -> str {
+    let cfg = one_rule(attribute, op, comparand)
+    let u = User.new("u").with(attribute, value.clone())
+    cfg.get_str("key", "default", .Some(u))
+}
+
+/// An identifier the operator can convert (semver, number, string list), so the evaluation
+/// reaches the comparison value.
+priv fn convertible_identifier(op: u64) -> str {
+    if op >= 4 && op <= 9 { return "1.0.0" }
+    if (op >= 10 && op <= 15) || op == 18 || op == 19 { return "1" }
+    if op == 26 || op == 27 || op == 34 || op == 35 { return "[\"a\"]" }
+    "a"
+}
+
+test "a missing comparison value makes every operator return the default" {
+    for op in 0..36 {
+        let got = one_rule("Identifier", op, "").get_str("key", "default", .Some(User.new(convertible_identifier(op))))
+        if got != "default" { let _ = dbg("op $op: $got") }
+        assert got == "default"
+    }
+    // An attribute that does not convert is checked first, like the .NET SDK: the rule is skipped.
+    assert one_rule("Identifier", 4, "").get_str("key", "default", .Some(User.new("a"))) == "false"
+    // An unknown operator fails too.
+    assert one_rule("Identifier", 99, "\"s\":\"a\"").get_str("key", "default", .Some(User.new("a"))) == "default"
+}
+
+test "semver operators (go-sdk TestOpSemverWithString)" {
+    let cases: Vec<(str, u64, str, bool)> = [
+        ("1.5.0", 4, "[\"1.5.0\"]", true), ("1.5.0", 4, "[\"1.5.0\",\"1.5.1\"]", true), ("1.5.0", 4, "[\"1.5.1\",\"1.5.2\"]", false),
+        ("1.5.0", 4, "[\"   1.5.0  \",\"1.5.2   \"]", true), ("1.5.0", 5, "[\"1.5.0\"]", false), ("1.5.0", 5, "[\"1.5.1\",\"1.5.2\"]", true),
+        ("1.4.0", 6, "\"1.5.0\"", true), ("1.4.0", 6, "\" 1.5.0 \"", true), ("1.4.0", 6, "\"1.4.0\"", false), ("1.4.0", 6, "\"1.3.0\"", false),
+        ("1.4.0", 8, "\"1.5.0\"", false), ("1.4.0", 8, "\"1.4.0\"", false), ("1.4.0", 8, "\"1.3.0\"", true),
+        ("1.4.0", 7, "\"1.5.0\"", true), ("1.4.0", 7, "\"1.4.0\"", true), ("1.4.0", 7, "\"1.3.0\"", false),
+        ("1.4.0", 9, "\"1.5.0\"", false), ("1.4.0", 9, "\"1.4.0\"", true), ("1.4.0", 9, "\"1.3.0\"", true),
+        ("1.0.0-alpha", 6, "\"1.0.0\"", true), ("1.0.0+build", 4, "[\"1.0.0\"]", true), ("1.0.0-rc.10", 8, "\"1.0.0-rc.9\"", true),
+    ]
+    for c in cases {
+        let (attr, op, value, want) = c
+        let key = if op == 4 || op == 5 { "l" } else { "s" }
+        let got = matches("Version", Attr.Text(attr.clone()), op, "\"$key\":$value") == "true"
+        if got != want { let _ = dbg("$attr op $op $value: expected $want") }
+        assert got == want
+    }
+}
+
+test "number operators with text attributes (go-sdk TestOpCmpNumWithStringValue)" {
+    let cases: Vec<(str, u64, f64, bool)> = [
+        ("1.5", 10, 1.5, true), ("1.5", 10, 1.6, false), ("1,5", 10, 1.5, true), ("1.5", 11, 1.5, false),
+        ("1.5", 12, 1.6, true), ("1.6", 12, 1.5, false), ("1.5", 12, 1.5, false), ("1.5", 13, 1.5, true),
+        ("1.5", 13, 1.6, true), ("1.6", 13, 1.5, false), (" 3 ", 10, 3.0, true), ("1e3", 14, 999.0, true),
+        ("bad", 10, 1.5, false), ("bad", 11, 1.5, false), ("bad", 12, 1.5, false), ("bad", 15, 1.5, false),
+    ]
+    for c in cases {
+        let (attr, op, value, want) = c
+        assert (matches("Number", Attr.Text(attr.clone()), op, "\"d\":$value") == "true") == want
+    }
+    assert matches("Number", Attr.Number(2.0), 14, "\"d\":1") == "true"
+    assert matches("Date", Attr.Date(1700000000.5), 19, "\"d\":1700000000") == "true"
+    assert matches("Date", Attr.Date(1700000000.5), 18, "\"d\":1700000000") == "false"
+    // A date attribute is not a number for the number operators.
+    assert matches("Number", Attr.Date(2.0), 14, "\"d\":1") == "false"
+}
+
+test "type checks, missing keys and broken configs never throw" {
+    let cfg = one_rule("Identifier", 28, "\"s\":\"a\"")
+    let e = cfg.evaluate("key", .Some(Value.Bool(true)), .None)
+    assert e.error == .SettingValueTypeMismatch
+    assert e.value == .Some(Value.Bool(true))
+    let missing = cfg.evaluate("nope", .Some(Value.Int(7)), .None)
+    assert missing.error == .SettingKeyMissing
+    assert missing.value == .Some(Value.Int(7))
+    assert missing.message.contains("'key'")
+    assert cfg.get_str("key", "d", .Some(User.new("a"))) == "true"
+    assert cfg.evaluate("key", .None, .Some(User.new("a"))).variation_id == .Some("test")
+    assert (try Config.parse(b"{\"f\":")).is_err()
+    assert (try Config.parse(b"[1,2]")).is_err()
+    // Percentages that do not add up to 100 fail the evaluation.
+    let short = (try Config.parse(b"{\"f\":{\"k\":{\"t\":1,\"v\":{\"s\":\"x\"},\"p\":[{\"p\":10,\"v\":{\"s\":\"a\"}}]}}}")).ok() ?? Config.empty()
+    let found = false
+    for id in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"] {
+        let r = short.evaluate("k", .Some(Value.Str("d")), .Some(User.new(id)))
+        if r.error == .InvalidConfigModel { found = true }
+    }
+    assert found
+    // A value whose type differs from the setting's type is a config error.
+    let bad = (try Config.parse(b"{\"f\":{\"k\":{\"t\":0,\"v\":{\"s\":\"x\"}}}}")).ok() ?? Config.empty()
+    assert bad.evaluate("k", .Some(Value.Bool(false)), .None).error == .InvalidConfigModel
+}
+
+test "text formatting of numbers and parsing" {
+    assert format_number(0.12345) == "0.12345"
+    assert format_number(125.0) == "125"
+    assert format_number(-1.23456789e96) == "-1.23456789e+96"
+    assert format_number(-12345.6789e-100) == "-1.23456789e-96"
+    assert format_number(1e21) == "1e+21"
+    assert format_number(1e20) == "100000000000000000000"
+    assert format_number(0.000001) == "0.000001"
+    assert format_number(1e-7) == "1e-7"
+    assert format_number(1680307199.999) == "1680307199.999"
+    assert format_number(std.f64.NAN) == "NaN"
+    assert parse_number(" 1,5 ") == .Some(1.5)
+    assert parse_number("-Infinity") == .Some(0.0 - std.f64.INFINITY)
+    assert parse_number("1e") == .None
+    assert parse_number("0x10") == .None
+    assert parse_number("") == .None
+    assert json_text_list(["a\"b", "ü"]) == "[\"a\\\"b\",\"ü\"]"
+}
+
+test "semver parsing follows the .NET SDK's strict mode" {
+    assert SemVer.parse("1.2.3").is_some()
+    assert SemVer.parse("1.2").is_none()
+    assert SemVer.parse("v1.2.3").is_none()
+    assert SemVer.parse("1.2.3-").is_none()
+    assert SemVer.parse("1.2.3-a.b+c.d").is_some()
+    assert SemVer.parse("99999999999.0.0").is_none()
+    let a = SemVer.parse("1.0.0-alpha") ?? SemVer { major: 0, minor: 0, patch: 0 }
+    let b = SemVer.parse("1.0.0-alpha.1") ?? SemVer { major: 0, minor: 0, patch: 0 }
+    let c = SemVer.parse("1.0.0") ?? SemVer { major: 0, minor: 0, patch: 0 }
+    assert a.compare(b) < 0
+    assert b.compare(c) < 0
+    assert c.compare(c) == 0
+}

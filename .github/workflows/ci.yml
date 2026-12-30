@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.23"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Blood compiles native code through Clang 16 or newer.
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang --version
+
+      # The official installer, pinned to the release the workspace's `toolchain` names. It
+      # verifies the archive against the release's SHA256SUMS.txt.
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o install.sh
+          sh install.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood version
+        run: blood --version
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      # Live tests against ConfigCat's CDN are opt-in (CONFIGCAT_LIVE_TESTS=1) and skipped here.
+      - name: Test
+        run: blood test

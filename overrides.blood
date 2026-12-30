@@ -1,0 +1,95 @@
+/// Flag overrides (`FlagOverrides`): settings from a map or a JSON file that replace or extend
+/// the downloaded config.
+namespace bloodcat
+
+/// How overrides combine with the downloaded config (`OverrideBehaviour`).
+@derive(std.Eq, std.Show, Copy)
+pub enum OverrideBehaviour {
+    /// Only the overrides; nothing is downloaded.
+    LocalOnly,
+    /// Downloaded settings, replaced by overrides with the same key.
+    LocalOverRemote,
+    /// Overrides, replaced by downloaded settings with the same key.
+    RemoteOverLocal,
+}
+
+/// Overrides: a config built from values or a JSON file, and how it combines. `file` is kept
+/// so `Client.reload_overrides` can read it again.
+pub struct FlagOverrides {
+    pub config: Config
+    pub behaviour: OverrideBehaviour
+    pub file: Option<str> = .None
+}
+
+/// A setting that serves `v` to everyone.
+pub fn Setting.of_value(move v: Value) -> Setting {
+    Setting { setting_type: v.setting_type(), served: Served { value: .Some(v) } }
+}
+
+/// Overrides from key/value pairs (`FlagOverrides.LocalDictionary`).
+pub fn FlagOverrides.from_values(values: [(str, Value)], behaviour: OverrideBehaviour) -> FlagOverrides {
+    let cfg = Config.empty()
+    for kv in values {
+        let (k, v) = kv
+        cfg.settings.insert(k.clone(), Setting.of_value(v.clone()))
+    }
+    FlagOverrides { config: cfg, behaviour }
+}
+
+/// A JSON value as a setting: strings, booleans, 32-bit whole numbers (`Int`) and other
+/// numbers (`Double`); anything else serves no valid value.
+priv fn json_setting(c: std.json.Cursor) -> Setting fails { std.json.Bad } {
+    let k = c.kind()?
+    if k == std.json.Kind.Bool { return Setting.of_value(Value.Bool(c.as_bool()?)) }
+    if k == std.json.Kind.Str { return Setting.of_value(Value.Str(c.as_str()?)) }
+    if k == std.json.Kind.Number {
+        let raw = std.text.from_utf8_lossy(c.raw()?)
+        let integral = !(raw.contains(".") || raw.contains("e") || raw.contains("E"))
+        if integral {
+            let i = c.as_i64() ?? std.i64.MAX
+            if i >= -2147483648 && i <= 2147483647 { return Setting.of_value(Value.Int(i)) }
+        }
+        return Setting.of_value(Value.Double(c.as_f64()?))
+    }
+    Setting {}
+}
+
+/// Overrides from JSON (`FlagOverrides.LocalFile` content): the simplified format
+/// `{"flags": {"key": value}}` or a full config JSON v6.
+pub fn FlagOverrides.from_json(text: [u8], behaviour: OverrideBehaviour) -> FlagOverrides fails { ParseError } {
+    if (try simplified(text)) is .Ok(.Some(cfg)) { return FlagOverrides { config: cfg, behaviour } }
+    FlagOverrides { config: Config.parse(text)?, behaviour }
+}
+
+/// The simplified `{"flags": {..}}` format, or `.None` when `text` is not in it.
+priv fn simplified(text: [u8]) -> Option<Config> fails { std.json.Bad } {
+    let .Some(f) = std.json.Cursor.new(text).get_field("flags")? else { return .None }
+    if f.kind()? != std.json.Kind.Object { return .None }
+    let cfg = Config.empty()
+    let it = f
+    while (it.next_field()?) is .Some(kv) { cfg.settings.insert(kv.key_str()?, json_setting(kv.value)?) }
+    .Some(cfg)
+}
+
+/// Overrides from a JSON file; `Client.reload_overrides` reads it again.
+pub fn FlagOverrides.from_file(path: str, behaviour: OverrideBehaviour) -> FlagOverrides needs { std.sys.Fs } fails { ParseError } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail ParseError { message: "Cannot find the local config file '$path'." } }
+    let o = FlagOverrides.from_json(bytes.view_of(), behaviour)?
+    o.file = .Some(path.clone())
+    o
+}
+
+/// The config evaluations use: `remote` combined with the overrides.
+pub fn FlagOverrides.apply(o: FlagOverrides, remote: Option<Config>) -> Option<Config> {
+    match o.behaviour {
+        OverrideBehaviour.LocalOnly => .Some(o.config.clone()),
+        OverrideBehaviour.LocalOverRemote => match remote {
+            .Some(r) => .Some(r.merged_with(o.config)),
+            .None => .Some(o.config.clone()),
+        },
+        OverrideBehaviour.RemoteOverLocal => match remote {
+            .Some(r) => .Some(o.config.merged_with(r)),
+            .None => .Some(o.config.clone()),
+        },
+    }
+}
