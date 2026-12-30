@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="bloodcat logo">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff5468"/>
+      <stop offset="0.55" stop-color="#d5122e"/>
+      <stop offset="1" stop-color="#8e0018"/>
+    </linearGradient>
+    <linearGradient id="ear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6b7d"/>
+      <stop offset="1" stop-color="#d5122e"/>
+    </linearGradient>
+  </defs>
+  <g stroke-linejoin="round">
+    <path d="M134 266 L98 116 L224 200 Z" fill="url(#ear)" stroke="#d5122e" stroke-width="14"/>
+    <path d="M378 266 L414 116 L288 200 Z" fill="url(#ear)" stroke="#d5122e" stroke-width="14"/>
+    <path d="M136 226 L116 152 L184 196 Z" fill="#ff9aa6" opacity="0.75"/>
+    <path d="M376 226 L396 152 L328 196 Z" fill="#ff9aa6" opacity="0.75"/>
+  </g>
+  <path d="M256 34 C300 110 408 218 408 326 C408 410 340 476 256 476 C172 476 104 410 104 326 C104 218 212 110 256 34 Z" fill="url(#body)"/>
+  <ellipse cx="196" cy="196" rx="17" ry="42" transform="rotate(32 196 196)" fill="#ffffff" opacity="0.38"/>
+  <circle cx="176" cy="250" r="7" fill="#ffffff" opacity="0.38"/>
+  <g>
+    <path d="M168 322 Q205 292 242 322 Q205 352 168 322 Z" fill="#fff6ea"/>
+    <path d="M270 322 Q307 292 344 322 Q307 352 270 322 Z" fill="#fff6ea"/>
+    <ellipse cx="205" cy="322" rx="6.5" ry="17" fill="#2b0009"/>
+    <ellipse cx="307" cy="322" rx="6.5" ry="17" fill="#2b0009"/>
+    <circle cx="209" cy="314" r="3" fill="#ffffff"/>
+    <circle cx="311" cy="314" r="3" fill="#ffffff"/>
+  </g>
+  <path d="M244 360 L268 360 L256 373 Z" fill="#ffd2d8" stroke="#ffd2d8" stroke-width="5" stroke-linejoin="round"/>
+  <g stroke="#ffe3e7" stroke-width="5" stroke-linecap="round" opacity="0.85">
+    <path d="M178 372 L118 362"/>
+    <path d="M178 386 L116 392"/>
+    <path d="M334 372 L394 362"/>
+    <path d="M334 386 L396 392"/>
+  </g>
+  <rect x="220" y="390" width="72" height="34" rx="17" fill="#2b0009" opacity="0.9"/>
+  <rect x="220" y="390" width="72" height="34" rx="17" fill="none" stroke="#fff6ea" stroke-width="4"/>
+  <circle cx="275" cy="407" r="12" fill="#7dffb3"/>
+</svg>

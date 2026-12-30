@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="bloodcat logo: a blood-drop cat with a feature-flag toggle for a mouth" width="180">
+</p>
+
 # bloodcat
 
 An unofficial, community [ConfigCat](https://configcat.com) SDK for the
