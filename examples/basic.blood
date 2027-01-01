@@ -13,7 +13,7 @@ pub layer bloodcat_examples.basic.PrintErrors: bloodcat.Hooks needs { std.sys.St
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, bloodcat.ConfigCache.None, std.Log.Null, PrintErrors } {
+    provide { tls.Unaudited, http.Client.Host, bloodcat.ConfigCache.None, std.Log.Null, PrintErrors } {
         let key = std.sys.Env.var("CONFIGCAT_SDK_KEY") ?? "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/AG6C1ngVb0CvM07un6JisQ"
         let args = std.os.args()
         let flag = if args.len() > 0 { args[0].clone() } else { "stringContainsDogDefaultCat" }

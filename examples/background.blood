@@ -3,7 +3,7 @@
 namespace bloodcat_examples.background
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, bloodcat.ConfigCache.Memory, std.Log.Null, bloodcat.Hooks.None } {
+    provide { tls.Unaudited, http.Client.Host, bloodcat.ConfigCache.Memory, std.Log.Null, bloodcat.Hooks.None } {
         let key = std.sys.Env.var("CONFIGCAT_SDK_KEY") ?? "configcat-sdk-1/PKDVCLf-Hq-h-kCzMp-L7Q/AG6C1ngVb0CvM07un6JisQ"
         let client = std.sync.Shared.new_mutex(bloodcat.Client.new(bloodcat.Options { sdk_key: key, mode: .AutoPoll(30000) }))
         let stop = std.sync.Atomic.new<bool>(false)

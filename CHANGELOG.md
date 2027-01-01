@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1 (unreleased)
+
+For Blood 0.0.30 (was 0.0.23). No API or behaviour change in the package itself.
+
+- Workspace: toolchain pinned to `0.0.30`; root grants declare `source: .Blood` (required since
+  0.0.27); the `http` -> `tls` grant is gone (the live tests now depend on `tls` directly).
+- HTTPS needs a `tls.Tls` layer at the root since Blood 0.0.27: the examples, the live tests and the
+  README provide `tls.Unaudited` next to `http.Client.Host`.
+- CI installs Blood 0.0.30.
+- Checked on 0.0.30: `blood check`, `blood lint` (0 findings), `blood test` (39/39, incl. the
+  official SDKs' evaluation matrices), and the live suites against ConfigCat's CDN
+  (`CONFIGCAT_LIVE_TESTS=1`, 3/3, 15 evaluation log suites with exact log text).
+
 ## 0.1.0 (unreleased)
 
 First version of `bloodcat`, for Blood 0.0.23.

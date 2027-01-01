@@ -16,7 +16,7 @@ priv fn download(sdk_key: str) -> Option<Config> needs { http.Client } {
 }
 
 test "live: every evaluation log suite against the current CDN configs, with exact log text" {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         if !live_enabled() { return }
         let failures: u64 = 0
         let ran: u64 = 0
@@ -45,7 +45,7 @@ test "live: every evaluation log suite against the current CDN configs, with exa
 }
 
 test "live: the downloaded test configs match the vendored matrix results" {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         if !live_enabled() { return }
         let .Some(cfg) = download("configcat-sdk-1/JcPbCGl_1E-K9M-fJOyKyQ/OfQqcTjfFUGBwMKqtyEOrQ") else {
             assert false
@@ -58,7 +58,7 @@ test "live: the downloaded test configs match the vendored matrix results" {
 }
 
 test "live: your own config downloads, parses and evaluates (CONFIGCAT_LIVE_SDK_KEY)" {
-    provide { http.Client.Host } {
+    provide { tls.Unaudited, http.Client.Host } {
         if !live_enabled() { return }
         let key = std.sys.Env.var("CONFIGCAT_LIVE_SDK_KEY")
         let cfg = key.clone().map { move k => download(k) } ?? .None

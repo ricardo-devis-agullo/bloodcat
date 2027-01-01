@@ -24,16 +24,20 @@ suites.
 blood pkg add github:ricardo-devis-agullo/bloodcat@v0.1.0
 ```
 
-It depends on Blood's `http` package. Add the grants `blood pkg add` prints for `http`
-(`Grant { via: ["http", "schedule"], caps: [.Clock] }`, `Grant { via: ["http", "tls"], caps: [.Fs] }`
-and `Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }`) to your `workspace.blood`, then run
-`blood pkg lock`.
+It depends on Blood's `http` package and needs Blood 0.0.30. Add the grants `blood pkg add` prints for
+`http` (`Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }` and
+`Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }`) to your `workspace.blood`,
+and `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to the package whose `main` provides the TLS
+layer, then run `blood pkg lock`.
+
+Since Blood 0.0.27 HTTPS goes through a `tls.Tls` layer you choose once at `main` (or `test`):
+`tls.Unaudited` (Blood's pure-Blood TLS 1.3, unaudited) or `tls.awslc` (AWS-LC).
 
 ## Use
 
 ```blood
 pub fn main() -> u8 {
-    provide { http.Client.Host, bloodcat.ConfigCache.None, bloodcat.Hooks.None, std.Log.Null } {
+    provide { tls.Unaudited, http.Client.Host, bloodcat.ConfigCache.None, bloodcat.Hooks.None, std.Log.Null } {
         let client = bloodcat.Client.new(bloodcat.Options { sdk_key: "#YOUR-SDK-KEY#" })
         let user: Option<bloodcat.User> = .Some(bloodcat.User.new("user-42").with_email("jane@example.com"))
         if client.get_bool("isMyAwesomeFeatureEnabled", false, user) {
@@ -138,7 +142,7 @@ With `log_level` at `Info` every evaluation also builds its evaluation log, as t
 ## Repository layout and CI
 
 The repository root is a Blood workspace (`workspace.blood`: this package plus `examples/`, the
-`http` grants and the pinned compiler, Blood 0.0.23). The package depends only on Blood's own
+`http` grants and the pinned compiler, Blood 0.0.30). The package depends only on Blood's own
 `http` package; `examples/` is a separate package (`bloodcat_examples`) that depends on it by path.
 `.github/workflows/ci.yml` installs Blood with the official installer on `ubuntu-latest` and runs
 `blood check`, `blood lint` and `blood test`.
